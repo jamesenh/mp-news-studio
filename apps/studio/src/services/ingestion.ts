@@ -20,6 +20,7 @@ import {
 	nowUtcIso,
 } from "../lib/time.ts";
 import { canonicalizeUrl } from "../lib/url.ts";
+import { parseSourceObservations, recordSourceObservations } from "./collection-guide.ts";
 
 export class LeaseConflictError extends Error {
 	constructor(message: string) {
@@ -498,14 +499,19 @@ export async function submitJobItems(
 	return result;
 }
 
-export async function submitNewsItems(
-	db: D1Database,
-	input: { circle_id?: unknown; items?: unknown } | null,
-) {
+export interface NewsSubmissionInput {
+	circle_id?: unknown;
+	items?: unknown;
+	run_id?: unknown;
+	source_observations?: unknown;
+}
+
+export async function submitNewsItems(db: D1Database, input: NewsSubmissionInput | null, agentId: string) {
 	const circleId = typeof input?.circle_id === "string" ? input.circle_id.trim() : "";
 	if (!circleId || !Array.isArray(input?.items)) {
 		throw new NewsSubmissionError("circle_id and items[] are required", 400);
 	}
+	const observations = parseSourceObservations(input.run_id, input.source_observations);
 	const items = input.items as IngestItemInput[];
 	for (const [index, item] of items.entries()) {
 		const url = typeof item?.url === "string" ? item.url.trim() : "";
@@ -555,7 +561,11 @@ export async function submitNewsItems(
 		},
 	}, nowIso);
 
-	return { circle_id: circleId, ...result };
+	return {
+		circle_id: circleId,
+		...result,
+		...(observations ? { source_observations: await recordSourceObservations(db, circleId, agentId, observations, nowIso) } : {}),
+	};
 }
 
 async function ingestItems(

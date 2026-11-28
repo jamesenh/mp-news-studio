@@ -34,9 +34,9 @@ def main():
         assert response.status_code == status, (path, response.status_code, response.text)
         return response.json()
 
-    def mcp(method, params=None):
+    def mcp(method, params=None, agent_headers=None):
         body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
-        return call("POST", "/mcp", headers=agent, json=body)["result"]
+        return call("POST", "/mcp", headers=agent_headers or agent, json=body)["result"]
 
     call("GET", "/health")
     call("GET", "/api/agent/subscriptions", 401)
@@ -56,7 +56,7 @@ def main():
     listed = next(item for item in circles if item["id"] == circle_id)
     assert listed["subscriptions"] == [] and listed["include_keywords"] == ["Claude Code"]
     tools = {tool["name"] for tool in mcp("tools/list")["tools"]}
-    assert {"submit_news_items", "list_active_subscriptions"} <= tools
+    assert {"submit_news_items", "list_active_subscriptions", "get_collection_guide"} <= tools
     assert "claim_collection_job" not in tools
     discovered = mcp("tools/call", {"name": "list_active_subscriptions"})["structuredContent"]
     assert listed in discovered["circles"]
@@ -103,6 +103,74 @@ def main():
     assert {article["source_name"] for article in articles} == {"example.org", "example.net"}
     assert {article["published_at_unknown"] for article in articles} == {True, False}
     print("Agent direct news submission passed via HTTP and MCP")
+
+    hermes = {**agent, "X-Agent-Id": "hermes-smoke"}
+    dot = {**agent, "X-Agent-Id": "dot-smoke"}
+    guide_path = f"/api/agent/circles/{circle_id}/collection-guide"
+    guide_call = {"name": "get_collection_guide", "arguments": {"circle_id": circle_id}}
+    call("GET", guide_path, 401)
+    call("GET", guide_path, 403, headers=editor)
+    call("GET", guide_path, 400, headers=agent, params={"limit": 9})
+    call("GET", f"/api/agent/circles/{suffix}/collection-guide", 404, headers=agent)
+    assert call("GET", guide_path, headers=hermes)["methods"] == []
+    seed_guide = "/api/agent/circles/circle_ai_news/collection-guide"
+    assert call("GET", seed_guide, headers=hermes, params={"methods": "feed", "limit": 1})["methods"][0]["origin"] == "subscription"
+
+    third = {"url": f"https://example.org/releases/observed-{suffix}", "title": "Claude Code adds tool call tracing"}
+    observation = {
+        "source_name": "Hacker News",
+        "method": "api",
+        "endpoint": "https://hn.algolia.com/api/v1/search_by_date",
+        "query_template": {"tags": "story", "query": "{topic}"},
+        "query_used": "Claude Code tracing",
+        "outcome": "found",
+        "result_url": third["url"],
+    }
+    report = {"circle_id": circle_id, "items": [third], "source_observations": [observation]}
+    call("POST", news_path, 400, headers=hermes, json=report)
+    report["run_id"] = f"smoke-{suffix}-1"
+    invalid_observation = {**observation, "endpoint": "https://example.org/search?api_key=not-a-real-key"}
+    call("POST", news_path, 400, headers=hermes, json={**report, "source_observations": [invalid_observation]})
+    assert call("GET", guide_path, headers=hermes)["methods"] == []
+    result = call("POST", news_path, headers=hermes, json=report)
+    assert result["created_items"] == 1
+    assert result["source_observations"] == {"recorded": 1, "duplicates": 0}
+
+    # Another Agent can read the learned method immediately. The guide omits run-specific text.
+    guide = mcp("tools/call", guide_call, dot)["structuredContent"]
+    assert guide["circle"]["id"] == circle_id and len(guide["methods"]) == 1
+    learned = guide["methods"][0]
+    assert learned["origin"] == "agent" and learned["endpoint"] == observation["endpoint"]
+    assert learned["query_template"] == observation["query_template"]
+    assert learned["found_runs"] == learned["verified_runs"] == 1
+    assert "query_used" not in learned and "result_url" not in learned
+    assert call("GET", seed_guide, headers=dot, params={"methods": "api"})["methods"] == []
+
+    # Retry the first run through the other transport and reorder the template keys.
+    reordered = {**observation, "query_template": {"query": "{topic}", "tags": "story"}}
+    replay = mcp("tools/call", {
+        "name": "submit_news_items",
+        "arguments": {**report, "source_observations": [reordered]},
+    }, hermes)["structuredContent"]
+    assert replay["deduplicated"] == 1 and replay["source_observations"] == {"recorded": 0, "duplicates": 1}
+
+    no_updates = {**reordered, "outcome": "no_updates", "query_used": "Claude Code releases"}
+    no_updates.pop("result_url")
+    blocked = {**no_updates, "method": "browser", "outcome": "access_blocked"}
+    feedback = mcp("tools/call", {
+        "name": "submit_news_items",
+        "arguments": {
+            "circle_id": circle_id, "items": [], "run_id": f"smoke-{suffix}-2",
+            "source_observations": [no_updates, blocked],
+        },
+    }, dot)["structuredContent"]
+    assert feedback["received"] == 0 and feedback["source_observations"] == {"recorded": 2, "duplicates": 0}
+    assert call("GET", guide_path, headers=hermes, params={"methods": "browser"})["methods"] == []
+    next_guide = call("GET", guide_path, headers=hermes, params={"methods": "api", "limit": 1})
+    learned_again, = next_guide["methods"]
+    assert learned_again["id"] == learned["id"]
+    assert learned_again["found_runs"] == 1 and learned_again["verified_runs"] == 2
+    print("Shared collection guide passed: Hermes HTTP report → Dot MCP read and feedback → Hermes HTTP read")
 
 
 if __name__ == "__main__":

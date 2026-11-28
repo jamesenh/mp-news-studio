@@ -1,7 +1,7 @@
 /**
  * Streamable HTTP MCP Server 端点（/mcp）：
  * 同时向 ChatGPT Dot / ChatGPT MCP / Hermes 暴露两类工具：
- * 1. 新闻采集工具：list_active_subscriptions / submit_news_items
+ * 1. 新闻采集工具：list_active_subscriptions / get_collection_guide / submit_news_items
  * 2. 写稿与配图协作工具：list_writing_jobs / get_topic_snapshot / submit_article_draft / upload_article_asset
  *
  * 这样 ChatGPT 或 Hermes 可直接读取你在手机上勾选并冻结好的选题快照，
@@ -17,6 +17,14 @@ import {
 	type PublicSource,
 } from "./services/articles.ts";
 import { decodeBase64ToBytes, storeAssetInR2 } from "./services/assets.ts";
+import {
+	COLLECTION_METHODS,
+	COLLECTION_OUTCOMES,
+	CollectionGuideError,
+	getCollectionGuide,
+	MAX_GUIDE_METHODS,
+	MAX_SOURCE_OBSERVATIONS,
+} from "./services/collection-guide.ts";
 import { listActiveSubscriptionsForAgent } from "./services/editor.ts";
 import {
 	claimJob,
@@ -41,11 +49,34 @@ const MCP_TOOLS = [
 	{
 		name: "submit_news_items",
 		description:
-			"Submit news found independently using any search method directly to an active circle. Deduplicates canonical URLs and clusters related events. No job or lease is required.",
+			"Submit independently collected news to an active circle. Include source_observations and a stable run_id to update the shared collection guide with methods you actually tried. Use an empty items array when reporting observations only.",
 		inputSchema: {
 			type: "object",
 			properties: {
 				circle_id: { type: "string", description: "An active circle ID from list_active_subscriptions." },
+				run_id: {
+					type: "string", pattern: "^[a-zA-Z0-9_.:-]{1,128}$",
+					description: "Generate a unique ID for this run when reporting observations. Reuse it on retry.",
+				},
+				source_observations: {
+					type: "array", maxItems: MAX_SOURCE_OBSERVATIONS,
+					items: {
+						type: "object",
+						properties: {
+							source_name: { type: "string", maxLength: 100 },
+							method: { type: "string", enum: COLLECTION_METHODS },
+							endpoint: { type: "string", maxLength: 1024, description: "Public HTTP(S) entry point without credentials or run-specific query parameters." },
+							query_template: {
+								type: "object", maxProperties: 6, additionalProperties: { type: "string", maxLength: 160 },
+								description: "Reusable non-secret query parameters, e.g. {\"query\":\"{topic}\",\"tags\":\"story\"}.",
+							},
+							query_used: { type: "string", maxLength: 240 },
+							outcome: { type: "string", enum: COLLECTION_OUTCOMES },
+							result_url: { type: "string", maxLength: 1024, description: "Optional original result URL discovered by this method." },
+						},
+						required: ["source_name", "method", "endpoint", "outcome"],
+					},
+				},
 				items: {
 					type: "array",
 					items: {
@@ -76,6 +107,19 @@ const MCP_TOOLS = [
 		name: "list_active_subscriptions",
 		description: "List active news circles, their keyword rules, and optional sources to guide your search.",
 		inputSchema: { type: "object", properties: {} },
+	},
+	{
+		name: "get_collection_guide",
+		description: "Read the latest shared collection guide before searching a circle. Returns a short list of reusable methods recently verified by Agents, with configured sources as a fallback. You can also discover sources outside the guide.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				circle_id: { type: "string", description: "An active circle ID from list_active_subscriptions." },
+				methods: { type: "array", items: { type: "string", enum: COLLECTION_METHODS }, minItems: 1, maxItems: COLLECTION_METHODS.length },
+				limit: { type: "integer", minimum: 1, maximum: MAX_GUIDE_METHODS, default: 6 },
+			},
+			required: ["circle_id"],
+		},
 	},
 	// ---- 外部 Agent 写稿与配图工具 ----
 	{
@@ -316,9 +360,11 @@ export async function handleMcpRequest(
 		try {
 			let data: unknown;
 			if (name === "submit_news_items") {
-				data = await submitNewsItems(env.DB, args);
+				data = await submitNewsItems(env.DB, args, callerIdentity);
 			} else if (name === "list_active_subscriptions") {
 				data = { circles: await listActiveSubscriptionsForAgent(env.DB) };
+			} else if (name === "get_collection_guide") {
+				data = await getCollectionGuide(env.DB, args);
 			} else if (name === "claim_collection_job") {
 				const claimed = await claimJob(env.DB, {
 					agentId: String(args.agent_id ?? callerIdentity),
@@ -393,7 +439,7 @@ export async function handleMcpRequest(
 					? "LEASE_CONFLICT"
 					: err instanceof JobNotFoundError
 						? "JOB_NOT_FOUND"
-						: err instanceof NewsSubmissionError
+						: err instanceof NewsSubmissionError || err instanceof CollectionGuideError
 							? err.status === 404 ? "CIRCLE_NOT_FOUND" : "INVALID_PAYLOAD"
 						: "TOOL_ERROR";
 			return rpcResult(body.id, {

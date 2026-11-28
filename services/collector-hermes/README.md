@@ -1,6 +1,6 @@
 # Hermes 新闻采集
 
-Hermes 可用网页搜索、浏览器、RSS/Atom、新闻 API 或其他可用工具自行采集。按仓库的 [Agent 接入手册](../../AGENTS.md) 选择圈子并通过 MCP `submit_news_items` 或 HTTP `POST /api/agent/news/items` 回传。
+Hermes 可用网页搜索、浏览器、RSS/Atom、新闻 API 或其他可用工具自行采集。按仓库的 [Agent 接入手册](../../AGENTS.md) 选择圈子，每轮读取共享采集指南，再通过 MCP `submit_news_items` 或 HTTP `POST /api/agent/news/items` 回传新闻和采集观测。
 
 需要定时运行时，在 Hermes 侧配置搜索范围、频率和回传步骤。
 

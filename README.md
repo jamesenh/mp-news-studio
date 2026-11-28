@@ -18,7 +18,7 @@ flowchart LR
 ## 核心特性
 
 - **情报流阅读与事件聚合（PC & 手机端 + 浅色/暗色模式）**：按圈子、时间、来源类型筛选，自动清理链接跟踪参数去重、聚合多源报道、标注「发布时间未知」，支持手动合并与拆分事件。
-- **Agent 自主搜索与新闻回传**：Hermes、ChatGPT Dot 等 Agent 自行选择网页搜索、浏览器、RSS / Atom 或新闻 API。Agent 自己安排采集时间，通过 HTTP 或 MCP 把新闻直接提交到圈子。
+- **Agent 自主搜索与新闻回传**：Hermes、ChatGPT Dot 等 Agent 每轮读取圈子的共享采集指南，自行选择网页搜索、浏览器、RSS / Atom 或新闻 API。提交新闻时可附上采集观测，验证过的方式会自动进入指南，供下一轮 Agent 复用。
 - **Agent 协作写稿 + 站内 Workflows 双引擎**：
   - 手机刷新闻勾选素材 → 一键**冻结原文快照**交给 Hermes / ChatGPT Dot 写稿配图，并回传至私有 R2 与版本库；
   - 也支持接入任意 **OpenAI 兼容文字/生图接口**，通过 Cloudflare Workflows 在后台一键生成、单段重写与单图独立重做；
@@ -46,8 +46,8 @@ flowchart LR
 请阅读仓库 <你的 GitHub 仓库地址> 中的 AGENTS.md 和 services/collector-dot/README.md，为我配置新闻公众号发布站接入：
 1. 连接 Streamable HTTP MCP Server：<https://你的域名>/mcp
 2. 认证 Header：Authorization: Bearer <你的 AGENT_API_TOKEN>
-3. 调用 list_active_subscriptions 查看圈子与搜索参考；
-4. 用可用工具自主搜索指定圈子的新闻，通过 submit_news_items 直接回传。需要定时运行时按我指定的频率创建 Dot 自动化；
+3. 调用 list_active_subscriptions 查圈子 ID，每轮用 get_collection_guide 读取共享采集指南；
+4. 用可用工具自主搜索指定圈子的新闻，通过 submit_news_items 回传新闻和采集观测。需要定时运行时按我指定的频率创建 Dot 自动化；
 5. 当我给你发送某个 article_id 时，通过 get_topic_snapshot 读取冻结素材，写稿配图后用 upload_article_asset 和 submit_article_draft 回传网站。
 ```
 

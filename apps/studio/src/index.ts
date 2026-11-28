@@ -23,6 +23,7 @@ import {
 	readAssetResponse,
 	storeAssetInR2,
 } from "./services/assets.ts";
+import { CollectionGuideError, getCollectionGuide } from "./services/collection-guide.ts";
 import {
 	addSourceSubscription,
 	createCircle,
@@ -43,6 +44,7 @@ import {
 	submitJobItems,
 	submitNewsItems,
 	type IngestItemInput,
+	type NewsSubmissionInput,
 } from "./services/ingestion.ts";
 import {
 	claimNextPublishOperation,
@@ -107,9 +109,20 @@ export default {
 					return jsonResponse({ circles: await listActiveSubscriptionsForAgent(env.DB) });
 				}
 
+				const guideMatch = path.match(/^\/api\/agent\/circles\/([^/]+)\/collection-guide$/);
+				if (guideMatch && method === "GET") {
+					const methods = url.searchParams.get("methods");
+					const limit = url.searchParams.get("limit");
+					return jsonResponse(await getCollectionGuide(env.DB, {
+						circle_id: decodeURIComponent(guideMatch[1]),
+						methods: methods === null ? undefined : methods.split(","),
+						limit: limit === null ? undefined : Number(limit),
+					}));
+				}
+
 				if (path === "/api/agent/news/items" && method === "POST") {
-					const body = await parseJsonBody<{ circle_id?: unknown; items?: unknown }>(request);
-					return jsonResponse(await submitNewsItems(env.DB, body));
+					const body = await parseJsonBody<NewsSubmissionInput>(request);
+					return jsonResponse(await submitNewsItems(env.DB, body, auth.identity ?? "agent-token"));
 				}
 
 				if (path === "/api/agent/jobs/claim" && method === "POST") {
@@ -693,7 +706,7 @@ export default {
 			if (err instanceof JobNotFoundError) {
 				return errorResponse(404, "JOB_NOT_FOUND", err.message);
 			}
-			if (err instanceof NewsSubmissionError) {
+			if (err instanceof NewsSubmissionError || err instanceof CollectionGuideError) {
 				return errorResponse(err.status, err.status === 404 ? "CIRCLE_NOT_FOUND" : "INVALID_PAYLOAD", err.message);
 			}
 			const message = err instanceof Error ? err.message : String(err);

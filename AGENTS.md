@@ -10,16 +10,17 @@ Cloudflare Studio 提供圈子配置、新闻入库、写稿协作和微信草�
 
 ## 自主搜索与新闻回传
 
-1. 调用 MCP `list_active_subscriptions` 或 HTTP `GET /api/agent/subscriptions`，确认目标圈子的 `id`、描述和关键词。启用的订阅来源、账号清单及附加说明可作为搜索参考。
-2. 根据用户指定的主题、时段和频率，在 Agent 自己的环境里搜索。可用网页搜索、浏览器、社交平台、RSS、新闻 API 或其他可用能力，也可以组合使用。需要定时采集时，在 Agent 侧安排运行。
+1. 调用 MCP `list_active_subscriptions` 或 HTTP `GET /api/agent/subscriptions`，确认目标圈子的 `id`。每轮先调用 `get_collection_guide({"circle_id":"..."})` 或 HTTP `GET /api/agent/circles/{id}/collection-guide`，读取圈子规则、已验证的采集方式和备用订阅。返回默认最多 6 条，可用 `methods` 按 `feed`、`api`、`browser`、`web_search` 筛选（HTTP 示例 `?methods=feed,api&limit=6`），`limit` 最大为 8。
+2. 根据用户指定的主题、时段和频率，在 Agent 自己的环境里搜索。按自身能力选用指南。遇到 `query_template` 时，将 `{topic}` 替换为本轮关键词。也可以主动寻找指南之外的来源。需要定时采集时，在 Agent 侧安排运行。
 3. 选取相关报道。回传可核查的原文 URL 和事实标题，有条件时附上简短摘要及原文证据。发布时间用 ISO 8601 UTC，无法确认时填 `null`。证据须为原文摘录，`locator` 写出出处。
-4. 调用 MCP `submit_news_items` 或 HTTP `POST /api/agent/news/items`，提交 `circle_id` 和 `items`。搜索结束即可回传，整个流程无需领任务、租约或续期。没有相关结果时可以结束本次运行。
+4. 调用 MCP `submit_news_items` 或 HTTP `POST /api/agent/news/items`，提交 `circle_id` 和 `items`。把这轮实际试过且值得复用或更新的采集方式放入 `source_observations`，每轮最多 12 条。为本轮生成唯一 `run_id`，网络重试时沿用。只回传观测时使用 `items: []`。
 
 示例请求体：
 
 ```json
 {
   "circle_id": "<从圈子列表取得的 id>",
+  "run_id": "run-20261128-82ad0887",
   "items": [
     {
       "url": "https://example.org/news/project-release",
@@ -29,11 +30,26 @@ Cloudflare Studio 提供圈子配置、新闻入库、写稿协作和微信草�
       "coverage": "summary_only",
       "evidence": [{"quote": "This release adds CLI debugging.", "locator": "Release notes"}]
     }
+  ],
+  "source_observations": [
+    {
+      "source_name": "Hacker News",
+      "method": "api",
+      "endpoint": "https://hn.algolia.com/api/v1/search_by_date",
+      "query_template": {"query": "{topic}", "tags": "story"},
+      "query_used": "CLI debugging",
+      "outcome": "found",
+      "result_url": "https://example.org/news/project-release"
+    }
   ]
 }
 ```
 
 每条必填 `url` 和 `title`。`coverage` 可用 `full`、`summary_only`、`title_only`。Studio 根据目标圈子的规则筛选标题和摘要，按原文 URL 规范化去重并聚合同一事件。同一材料可出现在多个圈子，重复提交会复用已有材料。
+
+每条观测必填 `source_name`、`method`、`endpoint`、`outcome`。`found` 表示找到相关线索，`no_updates` 表示入口可用但本轮无相关更新，`access_blocked` 表示当前环境无法访问，`error` 表示尝试失败。`query_template` 写固定参数和可替换的 `{topic}`，`query_used` 写本轮实际关键词。入口、参数及结果 URL 只填可共享的信息，凭据留在 Agent 环境。可用 `X-Agent-Id` 请求头标注调用方。
+
+Studio 按圈子、运行 ID 和采集方式去重观测，从最近 30 天的验证生成指南。相同入口、采集方式和查询模板会累积到同一条采集方式。请求返回 `source_observations.recorded` 和 `source_observations.duplicates`。单独回传新闻时可省略 `run_id` 和 `source_observations`。
 
 已有定时采集配置应切换到上述流程。Hermes 如需读取 RSS，可选用 [RSS/Atom 脚本](services/collector-hermes/README.md)。Dot 可直接使用自己的浏览器和搜索工具。
 

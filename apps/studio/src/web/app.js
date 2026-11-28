@@ -1275,7 +1275,7 @@
         )
         .join("") || '<p class="muted">暂无历史采集任务。</p>';
     } else {
-      const mcpSnippet = `MCP Server URL: https://${location.host}/mcp\nHeader: Authorization: Bearer <AGENT_API_TOKEN>\n\n新闻采集：用 list_active_subscriptions 查看圈子和关键词，自主搜索后用 submit_news_items 直接回传。\n写稿配图：list_writing_jobs / get_topic_snapshot / upload_article_asset / submit_article_draft`;
+      const mcpSnippet = `MCP Server URL: https://${location.host}/mcp\nHeader: Authorization: Bearer <AGENT_API_TOKEN>\n\n新闻采集：用 list_active_subscriptions 查圈子 ID，每轮用 get_collection_guide 读取共享采集指南，搜索后用 submit_news_items 回传新闻和采集观测。\n写稿配图：list_writing_jobs / get_topic_snapshot / upload_article_asset / submit_article_draft`;
       body.innerHTML =
         '<div class="side-panel-card">' +
         '<div style="font-weight:700;margin-bottom:8px">ChatGPT Dot / Hermes MCP 接入</div>' +
