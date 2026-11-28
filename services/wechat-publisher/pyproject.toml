@@ -1,0 +1,17 @@
+[project]
+name = "wechat-publisher-service"
+version = "0.1.0"
+description = "新闻公众号发布站 — 独立微信发布服务（固定出口、stable_token、草稿同步/更新、幂等操作记录与权限探测）"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "requests>=2.31.0",
+    "pyyaml>=6.0",
+    "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]

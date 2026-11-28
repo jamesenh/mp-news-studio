@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Cloudflare
+node_modules/
+.wrangler/
+.cloudflare/
+dist/
+build/
+
+# Secrets & personal deployment state
+.env
+.env.local
+.env.secrets
+*.secret.yaml
+wechat-publisher.local.yaml
+services/wechat-publisher/data/
+services/wechat-publisher/.token_cache*.json
+services/wechat-publisher/CAPABILITIES.md
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# OS / Editor
+.DS_Store
+Thumbs.db
