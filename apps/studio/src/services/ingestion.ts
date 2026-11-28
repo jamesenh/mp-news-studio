@@ -1,5 +1,6 @@
 /**
  * 外部采集 Agent 接入契约实现（同时服务 HTTP 接口与 MCP 工具）：
+ * - submitNewsItems: 将 Agent 自主采集的新闻直接写入圈子
  * - claimJob: 原子领取一项任务（支持能力过滤与过期租约接管）；无任务返回 null（HTTP 204）
  * - submitJobItems: 校验租约（过期/转交抛 LeaseConflictError -> HTTP 409）、按 batch_id 幂等、
  *   URL 规范化去重、关键词过滤、事件聚合
@@ -83,10 +84,7 @@ export interface IngestItemInput {
 	raw_meta?: Record<string, unknown>;
 }
 
-export interface SubmitItemsResult {
-	job_id: string;
-	batch_id: string;
-	idempotent_replay: boolean;
+interface IngestItemsResult {
 	received: number;
 	accepted: number;
 	filtered_out: number;
@@ -95,6 +93,21 @@ export interface SubmitItemsResult {
 	events_created: number;
 	events_merged: number;
 	item_ids: string[];
+}
+
+export interface SubmitItemsResult extends IngestItemsResult {
+	job_id: string;
+	batch_id: string;
+	idempotent_replay: boolean;
+}
+
+export class NewsSubmissionError extends Error {
+	constructor(
+		message: string,
+		readonly status: 400 | 404,
+	) {
+		super(message);
+	}
 }
 
 export interface FinishJobInput {
@@ -378,36 +391,35 @@ async function assignItemToEvent(
 	}
 
 	const nowIso = nowUtcIso();
+	const hasCircleLink = `SELECT 1 FROM event_items ei
+		JOIN events e ON e.id = ei.event_id
+		WHERE ei.item_id = ? AND e.circle_id = ?`;
 	// 保守阈值 0.45：确定有关联才聚合，不确定则独立成事件供编辑合并
 	if (bestEventId && bestScore >= 0.45) {
-		await db
-			.prepare(
+		const [linked] = await db.batch([
+			db.prepare(
 				`INSERT OR IGNORE INTO event_items (event_id, item_id, added_by, created_at)
-				 VALUES (?, ?, 'auto', ?)`,
-			)
-			.bind(bestEventId, params.itemId, nowIso)
-			.run();
-		await db
-			.prepare(
+				 SELECT id, ?, 'auto', ? FROM events WHERE id = ?
+				   AND NOT EXISTS (${hasCircleLink})`,
+			).bind(params.itemId, nowIso, bestEventId, params.itemId, params.circleId),
+			db.prepare(
 				`UPDATE events
 				 SET item_count = (SELECT COUNT(*) FROM event_items WHERE event_id = ?),
 				     updated_at = ?
-				 WHERE id = ?`,
-			)
-			.bind(bestEventId, nowIso, bestEventId)
-			.run();
-		return "merged";
+				 WHERE id = ? AND changes() > 0`,
+			).bind(bestEventId, nowIso, bestEventId),
+		]);
+		if (linked.meta.changes > 0) return "merged";
 	}
 
 	const eventId = makeId("evt");
-	await db
-		.prepare(
+	const [created] = await db.batch([
+		db.prepare(
 			`INSERT INTO events (
 				id, circle_id, title, subject, action, occurred_at, occurred_at_unknown,
 				item_count, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-		)
-		.bind(
+			) SELECT ?, ?, ?, ?, ?, ?, ?, 1, ?, ? WHERE NOT EXISTS (${hasCircleLink})`,
+		).bind(
 			eventId,
 			params.circleId,
 			params.title.slice(0, 140),
@@ -417,18 +429,15 @@ async function assignItemToEvent(
 			params.publishedUnknown ? 1 : 0,
 			nowIso,
 			nowIso,
-		)
-		.run();
-
-	await db
-		.prepare(
-			`INSERT OR IGNORE INTO event_items (event_id, item_id, added_by, created_at)
-			 VALUES (?, ?, 'auto', ?)`,
-		)
-		.bind(eventId, params.itemId, nowIso)
-		.run();
-
-	return "created";
+			params.itemId,
+			params.circleId,
+		),
+		db.prepare(
+			`INSERT INTO event_items (event_id, item_id, added_by, created_at)
+			 SELECT id, ?, 'auto', ? FROM events WHERE id = ?`,
+		).bind(params.itemId, nowIso, eventId),
+	]);
+	return created.meta.changes > 0 ? "created" : "already_linked";
 }
 
 export async function submitJobItems(
@@ -459,13 +468,108 @@ export async function submitJobItems(
 		return { ...prev, idempotent_replay: true };
 	}
 
-	const include = Array.from(
-		new Set([...safeJsonArray(job.circle_include), ...safeJsonArray(job.sub_include)]),
-	);
-	const exclude = Array.from(
-		new Set([...safeJsonArray(job.circle_exclude), ...safeJsonArray(job.sub_exclude)]),
-	);
+	const result: SubmitItemsResult = {
+		job_id: jobId,
+		batch_id: batchId,
+		idempotent_replay: false,
+		...await ingestItems(db, payload.items, {
+			circleId: job.circle_id,
+			include: [...safeJsonArray(job.circle_include), ...safeJsonArray(job.sub_include)],
+			exclude: [...safeJsonArray(job.circle_exclude), ...safeJsonArray(job.sub_exclude)],
+			job: { id: jobId, subscriptionId: job.subscription_id },
+			sourceForUrl: () => ({ id: job.source_id, name: job.source_name }),
+		}, nowIso),
+	};
 
+	await db.batch([
+		db.prepare(
+			`INSERT OR IGNORE INTO collection_batches (job_id, batch_id, result_json, created_at)
+			 VALUES (?, ?, ?, ?)`,
+		).bind(jobId, batchId, JSON.stringify(result), nowIso),
+		db.prepare(
+			`UPDATE collection_jobs
+			 SET items_ingested = items_ingested + ?,
+			     lease_expires_at = ?,
+			     updated_at = ?
+			 WHERE id = ? AND changes() > 0`,
+		).bind(result.accepted, addSecondsUtcIso(nowIso, 300), nowIso, jobId),
+	]);
+
+	return result;
+}
+
+export async function submitNewsItems(
+	db: D1Database,
+	input: { circle_id?: unknown; items?: unknown } | null,
+) {
+	const circleId = typeof input?.circle_id === "string" ? input.circle_id.trim() : "";
+	if (!circleId || !Array.isArray(input?.items)) {
+		throw new NewsSubmissionError("circle_id and items[] are required", 400);
+	}
+	const items = input.items as IngestItemInput[];
+	for (const [index, item] of items.entries()) {
+		const url = typeof item?.url === "string" ? item.url.trim() : "";
+		if (
+			!/^https?:\/\//i.test(url) || !URL.canParse(url) ||
+			typeof item?.title !== "string" || !item.title.trim()
+		) {
+			throw new NewsSubmissionError(`items[${index}] needs an HTTP(S) URL and a title`, 400);
+		}
+		if (
+			(item.summary !== undefined && typeof item.summary !== "string") ||
+			(item.published_at != null && typeof item.published_at !== "string") ||
+			(item.coverage !== undefined && !["full", "summary_only", "title_only"].includes(item.coverage))
+		) {
+			throw new NewsSubmissionError(`items[${index}] has invalid summary, published_at or coverage`, 400);
+		}
+	}
+
+	const circle = await db.prepare(
+		`SELECT include_keywords_json, exclude_keywords_json FROM circles WHERE id = ? AND enabled = 1`,
+	).bind(circleId).first<{ include_keywords_json: string; exclude_keywords_json: string }>();
+	if (!circle) {
+		throw new NewsSubmissionError("Active news circle not found", 404);
+	}
+
+	const nowIso = nowUtcIso();
+	const sources = new Map<string, { id: string; name: string }>();
+	const result = await ingestItems(db, items, {
+		circleId,
+		include: safeJsonArray(circle.include_keywords_json),
+		exclude: safeJsonArray(circle.exclude_keywords_json),
+		async sourceForUrl(canonicalUrl) {
+			const url = new URL(canonicalUrl);
+			const host = url.hostname;
+			const cached = sources.get(host);
+			if (cached) return cached;
+			const source = await db.prepare(
+				`INSERT INTO sources (id, slug, name, url, source_type, created_at, updated_at)
+				 VALUES (?, ?, ?, ?, 'web', ?, ?)
+				 ON CONFLICT(slug) DO UPDATE SET slug = excluded.slug
+				 RETURNING id, name`,
+			).bind(makeId("src"), `agent-web:${host}`, host, url.origin, nowIso, nowIso)
+				.first<{ id: string; name: string }>();
+			if (!source) throw new Error("Unable to resolve news source");
+			sources.set(host, source);
+			return source;
+		},
+	}, nowIso);
+
+	return { circle_id: circleId, ...result };
+}
+
+async function ingestItems(
+	db: D1Database,
+	items: IngestItemInput[],
+	destination: {
+		circleId: string;
+		include: string[];
+		exclude: string[];
+		job?: { id: string; subscriptionId: string };
+		sourceForUrl: (url: string) => { id: string; name: string } | Promise<{ id: string; name: string }>;
+	},
+	nowIso: string,
+): Promise<IngestItemsResult> {
 	let accepted = 0;
 	let filteredOut = 0;
 	let deduplicated = 0;
@@ -474,14 +578,14 @@ export async function submitJobItems(
 	let eventsMerged = 0;
 	const itemIds: string[] = [];
 
-	for (const raw of payload.items ?? []) {
+	for (const raw of items) {
 		if (!raw || typeof raw.url !== "string" || !raw.url.trim() || typeof raw.title !== "string" || !raw.title.trim()) {
 			continue;
 		}
 		const title = raw.title.trim();
 		const summary = (raw.summary ?? "").trim();
 
-		if (!passesKeywordFilter(title, summary, include, exclude)) {
+		if (!passesKeywordFilter(title, summary, destination.include, destination.exclude)) {
 			filteredOut++;
 			continue;
 		}
@@ -496,93 +600,57 @@ export async function submitJobItems(
 						locator: typeof e.locator === "string" ? e.locator.trim() : "",
 					}))
 			: [];
-		const coverage =
-			raw.coverage ??
-			(summary.length >= 60 ? "summary_only" : summary.length > 0 ? "summary_only" : "title_only");
+		const coverage = raw.coverage ?? (summary ? "summary_only" : "title_only");
+		const source = await destination.sourceForUrl(canonicalUrl);
+		const newItemId = makeId("itm");
+		const item = await db.prepare(
+			`INSERT INTO items (
+				id, canonical_url, original_url, source_id, source_name, title,
+				published_at, published_at_unknown, discovered_at, summary,
+				evidence_json, coverage, raw_meta_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(canonical_url) DO UPDATE SET
+				summary = CASE WHEN LENGTH(excluded.summary) > LENGTH(items.summary)
+					THEN excluded.summary ELSE items.summary END,
+				published_at = COALESCE(items.published_at, excluded.published_at),
+				published_at_unknown = (COALESCE(items.published_at, excluded.published_at) IS NULL),
+				updated_at = excluded.updated_at
+			RETURNING id, published_at, discovered_at`,
+		).bind(
+			newItemId, canonicalUrl, raw.url.trim(), source.id, source.name, title,
+			pub.iso, pub.unknown ? 1 : 0, nowIso, summary, JSON.stringify(evidence),
+			coverage, JSON.stringify(raw.raw_meta ?? {}), nowIso, nowIso,
+		).first<{ id: string; published_at: string | null; discovered_at: string }>();
+		if (!item) throw new Error("Unable to store news item");
+		if (item.id === newItemId) createdItems++;
+		else deduplicated++;
 
-		let itemId: string;
-		const existing = await db
-			.prepare(`SELECT id, summary, published_at, evidence_json FROM items WHERE canonical_url = ?`)
-			.bind(canonicalUrl)
-			.first<{ id: string; summary: string; published_at: string | null; evidence_json: string }>();
-
-		if (existing) {
-			itemId = existing.id;
-			deduplicated++;
-			// 若新回传补全了缺失的发布时间或更丰富的摘要，平滑补全
-			const betterSummary = summary.length > (existing.summary?.length ?? 0) ? summary : existing.summary;
-			const betterPub = existing.published_at ?? pub.iso;
-			const betterPubUnknown = betterPub ? 0 : 1;
-			await db
-				.prepare(
-					`UPDATE items
-					 SET summary = ?, published_at = ?, published_at_unknown = ?, updated_at = ?
-					 WHERE id = ?`,
-				)
-				.bind(betterSummary, betterPub, betterPubUnknown, nowIso, itemId)
-				.run();
-		} else {
-			itemId = makeId("itm");
-			await db
-				.prepare(
-					`INSERT INTO items (
-						id, canonical_url, original_url, source_id, source_name, title,
-						published_at, published_at_unknown, discovered_at, summary,
-						evidence_json, coverage, raw_meta_json, created_at, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				)
-				.bind(
-					itemId,
-					canonicalUrl,
-					raw.url.trim(),
-					job.source_id,
-					job.source_name,
-					title,
-					pub.iso,
-					pub.unknown ? 1 : 0,
-					nowIso,
-					summary,
-					JSON.stringify(evidence),
-					coverage,
-					JSON.stringify(raw.raw_meta ?? {}),
-					nowIso,
-					nowIso,
-				)
-				.run();
-			createdItems++;
-		}
-
-		// 记录命中的订阅与圈子（一篇公告可进入多个圈子）
-		await db
-			.prepare(
+		if (destination.job) {
+			await db.prepare(
 				`INSERT OR IGNORE INTO item_subscriptions (
 					item_id, subscription_id, circle_id, job_id, matched_at
 				) VALUES (?, ?, ?, ?, ?)`,
-			)
-			.bind(itemId, job.subscription_id, job.circle_id, jobId, nowIso)
-			.run();
+			).bind(item.id, destination.job.subscriptionId, destination.circleId, destination.job.id, nowIso).run();
+		}
 
 		const evtOutcome = await assignItemToEvent(db, {
-			circleId: job.circle_id,
-			itemId,
+			circleId: destination.circleId,
+			itemId: item.id,
 			title,
 			summary,
-			publishedAt: pub.iso,
-			publishedUnknown: pub.unknown,
-			discoveredAt: nowIso,
+			publishedAt: item.published_at,
+			publishedUnknown: item.published_at === null,
+			discoveredAt: item.discovered_at,
 		});
 		if (evtOutcome === "created") eventsCreated++;
 		if (evtOutcome === "merged") eventsMerged++;
 
 		accepted++;
-		itemIds.push(itemId);
+		itemIds.push(item.id);
 	}
 
-	const result: SubmitItemsResult = {
-		job_id: jobId,
-		batch_id: batchId,
-		idempotent_replay: false,
-		received: (payload.items ?? []).length,
+	return {
+		received: items.length,
 		accepted,
 		filtered_out: filteredOut,
 		deduplicated,
@@ -591,29 +659,6 @@ export async function submitJobItems(
 		events_merged: eventsMerged,
 		item_ids: itemIds,
 	};
-
-	await db
-		.prepare(
-			`INSERT OR IGNORE INTO collection_batches (job_id, batch_id, result_json, created_at)
-			 VALUES (?, ?, ?, ?)`,
-		)
-		.bind(jobId, batchId, JSON.stringify(result), nowIso)
-		.run();
-
-	// 续期租约并累加已入库条数
-	const extendedLease = addSecondsUtcIso(nowIso, 300);
-	await db
-		.prepare(
-			`UPDATE collection_jobs
-			 SET items_ingested = items_ingested + ?,
-			     lease_expires_at = ?,
-			     updated_at = ?
-			 WHERE id = ?`,
-		)
-		.bind(accepted, extendedLease, nowIso, jobId)
-		.run();
-
-	return result;
 }
 
 export async function finishJob(

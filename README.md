@@ -3,14 +3,22 @@
 面向个人编辑与 AI Agent 协作的开源新闻情报阅读台与微信公众号发布工作站：
 **Cloudflare Workers + D1 + R2 + Workflows** 负责情报聚合、跨端阅读、选题快照与版本管理；**Hermes / ChatGPT Dot** 通过 HTTP 与 **MCP** 负责新闻采集、写稿与配图；独立本地服务负责在微信白名单 IP 出口完成草稿箱同步与更新。
 
-![系统架构图](./公众号发布站架构图.png)
+```mermaid
+flowchart LR
+    Agent["Hermes / ChatGPT Dot 等 Agent"] -->|自主搜索| Sources["网页、RSS、社交平台、新闻 API"]
+    Agent -->|HTTP / MCP 回传新闻| Studio["Cloudflare Studio"]
+    Editor["编辑"] <-->|阅读、选题、审稿| Studio
+    Studio --> D1["D1 新闻与稿件"]
+    Studio --> Workflows["Workflows 写稿与配图"]
+    Workflows --> R2["R2 私有素材库"]
+    Bridge["微信发布服务"] -->|读取草稿同步请求| Studio
+    Bridge --> MP["微信公众号草稿箱"]
+```
 
 ## 核心特性
 
 - **情报流阅读与事件聚合（PC & 手机端 + 浅色/暗色模式）**：按圈子、时间、来源类型筛选，自动清理链接跟踪参数去重、聚合多源报道、标注「发布时间未知」，支持手动合并与拆分事件。
-- **双采集 Agent 路由（Hermes + ChatGPT Dot）**：
-  - **Hermes**：通过 HTTP 契约低成本定时抓取 RSS / Atom 官方博客与开源发布（无任务返回 `204`，零模型消耗）。
-  - **ChatGPT Dot**：通过标准 Streamable HTTP **MCP**（`/mcp`）领取 X 平台等需要浏览器/联网理解的来源。
+- **Agent 自主搜索与新闻回传**：Hermes、ChatGPT Dot 等 Agent 自行选择网页搜索、浏览器、RSS / Atom 或新闻 API。Agent 自己安排采集时间，通过 HTTP 或 MCP 把新闻直接提交到圈子。
 - **Agent 协作写稿 + 站内 Workflows 双引擎**：
   - 手机刷新闻勾选素材 → 一键**冻结原文快照**交给 Hermes / ChatGPT Dot 写稿配图，并回传至私有 R2 与版本库；
   - 也支持接入任意 **OpenAI 兼容文字/生图接口**，通过 Cloudflare Workflows 在后台一键生成、单段重写与单图独立重做；
@@ -30,7 +38,7 @@
 请阅读仓库 <你的 GitHub 仓库地址> 中的 AGENTS.md 和 services/collector-hermes/README.md，帮我完成新闻公众号发布站的 Hermes 采集端与 MCP 协作配置：
 1. 站点地址 MP_STUDIO_URL=<https://你的域名>
 2. 采集身份令牌 MP_AGENT_API_TOKEN=<你的 AGENT_API_TOKEN>
-请帮我安装所需依赖、先执行一轮 --capabilities hermes,rss,atom 验证入库、再创建每 15 分钟自动运行的定时任务，并接入 <https://你的域名>/mcp 以便后续协作写稿与传图。
+请查询可用圈子和关键词，选择合适的搜索方式采集新闻并直接回传，先验证一轮入库。需要定时运行时按我指定的频率配置 Hermes 定时任务，写稿和传图可接入 <https://你的域名>/mcp。
 ```
 
 ### 给 ChatGPT Dot 的安装提示词
@@ -38,8 +46,8 @@
 请阅读仓库 <你的 GitHub 仓库地址> 中的 AGENTS.md 和 services/collector-dot/README.md，为我配置新闻公众号发布站接入：
 1. 连接 Streamable HTTP MCP Server：<https://你的域名>/mcp
 2. 认证 Header：Authorization: Bearer <你的 AGENT_API_TOKEN>
-3. 调用 tools/list 验证 8 个采集与写稿工具可用；
-4. 创建一个每小时运行的后台任务，调用 claim_collection_job（capabilities: ["dot", "x_platform"]）采集 X 平台 AI 一线动态，按契约回传并推进游标；
+3. 调用 list_active_subscriptions 查看圈子与搜索参考；
+4. 用可用工具自主搜索指定圈子的新闻，通过 submit_news_items 直接回传。需要定时运行时按我指定的频率创建 Dot 自动化；
 5. 当我给你发送某个 article_id 时，通过 get_topic_snapshot 读取冻结素材，写稿配图后用 upload_article_asset 和 submit_article_draft 回传网站。
 ```
 
@@ -49,7 +57,7 @@
 
 ### 1. 环境准备
 - Node.js >= 22.18、`pnpm`、Cloudflare 官方 `cf` CLI（`npm i -g cf && cf auth login`）
-- Python 3.10+（运行 Hermes 采集端与本地微信发布服务）
+- Python 3.10+（运行可选的 RSS/Atom 脚本与本地微信发布服务）
 
 ### 2. 创建 Cloudflare D1 与 R2 资源
 ```bash
@@ -99,12 +107,12 @@ python3 -m app.cli worker --studio-url https://<你的域名> --token <你的 PU
 ```text
 ├── AGENTS.md                        # 给 Hermes / ChatGPT Dot 阅读的自助安装与操作手册
 ├── 公众号发布站实现方案.md           # 详细系统设计与验收方案
-├── 公众号发布站架构图.png / .svg     # 系统架构图
-├── apps/studio/                     # Cloudflare Worker（编辑台 UI + API + Cron + Workflows + MCP）
+├── 公众号发布站架构图.png            # 初版架构图
+├── apps/studio/                     # Cloudflare Worker（编辑台 UI + API + Workflows + MCP）
 │   ├── cloudflare.config.ts         # 声明式资源配置（从 .env.local 读取个人域名与 D1 ID）
 │   ├── migrations/                  # D1 数据库表结构与 AI 圈子初始种子数据
 │   └── src/                         # Worker 路由、MCP、Workflows 与浅/暗色响应式前端
-├── services/collector-hermes/       # Hermes RSS/Atom 采集端
+├── services/collector-hermes/       # Hermes 接入说明与可选 RSS/Atom 脚本
 ├── services/collector-dot/          # ChatGPT Dot MCP 接入说明
 └── services/wechat-publisher/       # 独立微信发布服务（stable_token、草稿同步/更新、冲突检测）
 ```

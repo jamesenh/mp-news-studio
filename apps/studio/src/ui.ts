@@ -183,7 +183,7 @@ export function renderStudioHtml(siteDomain: string): string {
       </div>
       <div class="nav-seg" style="margin-bottom:14px">
         <button data-stab="sources" class="active">订阅来源</button>
-        <button data-stab="jobs">采集日志</button>
+        <button data-stab="jobs">历史采集日志</button>
         <button data-stab="mcp">MCP 接入</button>
       </div>
       <div id="settings-body"></div>

@@ -7,7 +7,7 @@ import { makeId, nowUtcIso } from "../lib/time.ts";
 export async function listCirclesWithSubscriptions(db: D1Database) {
 	const circles = await db
 		.prepare(`SELECT * FROM circles ORDER BY created_at ASC`)
-		.all<Record<string, unknown>>();
+		.all<{ id: string; slug: string; name: string; description: string; [key: string]: unknown }>();
 
 	const subs = await db
 		.prepare(
@@ -44,9 +44,30 @@ export async function listCirclesWithSubscriptions(db: D1Database) {
 	return (circles.results ?? []).map((c) => ({
 		...c,
 		enabled: Boolean(c.enabled),
-		include_keywords: parseJsonSafe(c.include_keywords_json, []),
-		exclude_keywords: parseJsonSafe(c.exclude_keywords_json, []),
+		include_keywords: parseJsonSafe<string[]>(c.include_keywords_json, []),
+		exclude_keywords: parseJsonSafe<string[]>(c.exclude_keywords_json, []),
 		subscriptions: subsByCircle.get(String(c.id)) ?? [],
+	}));
+}
+
+export async function listActiveSubscriptionsForAgent(db: D1Database) {
+	const circles = await listCirclesWithSubscriptions(db);
+	return circles.filter((circle) => circle.enabled).map((circle) => ({
+		id: circle.id,
+		slug: circle.slug,
+		name: circle.name,
+		description: circle.description,
+		include_keywords: circle.include_keywords,
+		exclude_keywords: circle.exclude_keywords,
+		subscriptions: circle.subscriptions.filter((source) => source.enabled).map((source) => ({
+			id: source.id,
+			source_name: source.source_name,
+			source_url: source.source_url,
+			source_type: source.source_type,
+			source_config: source.source_config,
+			include_keywords: source.include_keywords,
+			exclude_keywords: source.exclude_keywords,
+		})),
 	}));
 }
 

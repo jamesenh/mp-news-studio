@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { bindings, defineConfig, exports, triggers } from "cf/config";
+import { bindings, defineConfig, exports } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 function loadLocalEnv(): Record<string, string> {
@@ -37,9 +37,7 @@ export default defineConfig({
 		compatibilityFlags: ["nodejs_compat"],
 		entrypoint,
 		...(customDomain ? { domains: [customDomain] } : {}),
-		triggers: [
-			triggers.scheduled({ schedule: "*/15 * * * *" }),
-		],
+		triggers: [],
 		exports: {
 			ArticleGenerationWorkflow: exports.workflow({
 				name: `${workerName}-article-generation`,

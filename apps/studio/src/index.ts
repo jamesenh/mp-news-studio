@@ -26,6 +26,7 @@ import {
 import {
 	addSourceSubscription,
 	createCircle,
+	listActiveSubscriptionsForAgent,
 	listCirclesWithSubscriptions,
 	listEventsWithItems,
 	listRecentJobs,
@@ -38,7 +39,9 @@ import {
 	finishJob,
 	JobNotFoundError,
 	LeaseConflictError,
+	NewsSubmissionError,
 	submitJobItems,
+	submitNewsItems,
 	type IngestItemInput,
 } from "./services/ingestion.ts";
 import {
@@ -48,7 +51,6 @@ import {
 	listArticlePublishOperations,
 	reportPublishOperationResult,
 } from "./services/publishing.ts";
-import { enqueueDueJobs } from "./services/scheduler.ts";
 import { renderStudioHtml } from "./ui.ts";
 
 export { ArticleGenerationWorkflow } from "./workflows/article_generation.ts";
@@ -99,6 +101,15 @@ export default {
 				const auth = await authenticateRole(request, env, "agent", ctx);
 				if (!auth.ok) {
 					return errorResponse(auth.status ?? 401, "UNAUTHORIZED", auth.error ?? "Unauthorized");
+				}
+
+				if (path === "/api/agent/subscriptions" && method === "GET") {
+					return jsonResponse({ circles: await listActiveSubscriptionsForAgent(env.DB) });
+				}
+
+				if (path === "/api/agent/news/items" && method === "POST") {
+					const body = await parseJsonBody<{ circle_id?: unknown; items?: unknown }>(request);
+					return jsonResponse(await submitNewsItems(env.DB, body));
 				}
 
 				if (path === "/api/agent/jobs/claim" && method === "POST") {
@@ -307,16 +318,6 @@ export default {
 					const updated = await updateSubscription(env.DB, decodeURIComponent(subMatch[1]), body);
 					if (!updated) return errorResponse(404, "NOT_FOUND", "Subscription not found");
 					return jsonResponse(updated);
-				}
-
-				if (path === "/api/editor/schedule/run" && method === "POST") {
-					const body = (await parseJsonBody<{ subscription_id?: string; force?: boolean }>(request)) ?? {};
-					return jsonResponse(
-						await enqueueDueJobs(env.DB, {
-							subscriptionId: body.subscription_id,
-							force: Boolean(body.force),
-						}),
-					);
 				}
 
 				if (path === "/api/editor/jobs" && method === "GET") {
@@ -692,24 +693,12 @@ export default {
 			if (err instanceof JobNotFoundError) {
 				return errorResponse(404, "JOB_NOT_FOUND", err.message);
 			}
+			if (err instanceof NewsSubmissionError) {
+				return errorResponse(err.status, err.status === 404 ? "CIRCLE_NOT_FOUND" : "INVALID_PAYLOAD", err.message);
+			}
 			const message = err instanceof Error ? err.message : String(err);
 			console.error(JSON.stringify({ event: "http_error", method, path, error: message }));
 			return errorResponse(500, "INTERNAL_ERROR", message);
 		}
-	},
-
-	async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-		const task = (async () => {
-			const summary = await enqueueDueJobs(env.DB);
-			console.log(
-				JSON.stringify({
-					event: "cron_scheduled",
-					cron: controller.cron,
-					scheduledTime: new Date(controller.scheduledTime).toISOString(),
-					...summary,
-				}),
-			);
-		})();
-		ctx.waitUntil(task);
 	},
 } satisfies ExportedHandler<Env>;

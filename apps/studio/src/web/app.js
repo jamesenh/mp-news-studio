@@ -1192,7 +1192,7 @@
     }
   }
 
-  // ---- 设置抽屉（来源管理 + 采集任务 + MCP 连接说明） ----
+  // ---- 设置抽屉（来源管理、历史采集日志和 MCP 接入） ----
   async function openSettings() {
     document.getElementById("settings-overlay").classList.remove("hidden");
     await renderSettingsContent();
@@ -1211,8 +1211,7 @@
     if (state.settingsTab === "sources") {
       await loadCircles();
       body.innerHTML =
-        '<div class="row between" style="margin-bottom:12px"><span class="muted">管理订阅来源与采集频率</span>' +
-        '<button class="btn primary sm" id="btn-run-all-sched">立即排队采集</button></div>' +
+        '<p class="muted">启用的来源会作为 Agent 的搜索参考。</p>' +
         state.circles
           .map((c) =>
             (c.subscriptions || [])
@@ -1224,37 +1223,26 @@
                   esc(s.source_name) +
                   "</strong>" +
                   '<span class="badge ' +
-                  (s.collector_capability === "dot" ? "x" : "brand") +
+                  (s.source_type === "x_platform" ? "x" : "brand") +
                   '">' +
-                  esc(s.collector_capability + " / " + s.source_type) +
+                  esc(s.source_type) +
                   "</span></div>" +
                   '<div class="muted" style="word-break:break-all;margin-bottom:6px">' +
                   esc(s.source_url) +
                   "</div>" +
-                  '<div class="row between"><span class="muted">每 ' +
-                  s.interval_minutes +
-                  " 分钟 · 最近成功：" +
-                  esc(fmtRelative(s.last_success_at) || "—") +
-                  '</span><div class="row">' +
+                  '<div class="row">' +
                   '<button class="btn sm" data-toggle-sub="' +
                   esc(s.id) +
                   '" data-next-en="' +
                   (!s.enabled ? "1" : "0") +
                   '">' +
                   (s.enabled ? "暂停" : "启用") +
-                  "</button>" +
-                  '<button class="btn sm" data-enq-sub="' +
-                  esc(s.id) +
-                  '">立即拉取</button></div></div></div>',
+                  "</button></div></div>",
               )
               .join(""),
           )
           .join("");
 
-      body.querySelector("#btn-run-all-sched")?.addEventListener("click", async () => {
-        const res = await api("/api/editor/schedule/run", { method: "POST", body: JSON.stringify({ force: true }) });
-        toast("已排队 " + res.jobs_created + " 个采集任务");
-      });
       body.querySelectorAll("[data-toggle-sub]").forEach((el) => {
         el.addEventListener("click", async () => {
           await api("/api/editor/subscriptions/" + el.getAttribute("data-toggle-sub"), {
@@ -1262,15 +1250,6 @@
             body: JSON.stringify({ enabled: el.getAttribute("data-next-en") === "1" }),
           });
           await renderSettingsContent();
-        });
-      });
-      body.querySelectorAll("[data-enq-sub]").forEach((el) => {
-        el.addEventListener("click", async () => {
-          const res = await api("/api/editor/schedule/run", {
-            method: "POST",
-            body: JSON.stringify({ subscription_id: el.getAttribute("data-enq-sub"), force: true }),
-          });
-          toast("已为该来源创建 " + res.jobs_created + " 个任务");
         });
       });
     } else if (state.settingsTab === "jobs") {
@@ -1294,9 +1273,9 @@
             esc(fmtRelative(j.updated_at)) +
             "</div></div>",
         )
-        .join("");
+        .join("") || '<p class="muted">暂无历史采集任务。</p>';
     } else {
-      const mcpSnippet = `MCP Server URL: https://${location.host}/mcp\nHeader: Authorization: Bearer <AGENT_API_TOKEN>\n\n可用工具：\n- claim_collection_job / submit_collection_items / finish_collection_job\n- list_writing_jobs / get_topic_snapshot / upload_article_asset / submit_article_draft`;
+      const mcpSnippet = `MCP Server URL: https://${location.host}/mcp\nHeader: Authorization: Bearer <AGENT_API_TOKEN>\n\n新闻采集：用 list_active_subscriptions 查看圈子和关键词，自主搜索后用 submit_news_items 直接回传。\n写稿配图：list_writing_jobs / get_topic_snapshot / upload_article_asset / submit_article_draft`;
       body.innerHTML =
         '<div class="side-panel-card">' +
         '<div style="font-weight:700;margin-bottom:8px">ChatGPT Dot / Hermes MCP 接入</div>' +

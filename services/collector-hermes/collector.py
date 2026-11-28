@@ -1,32 +1,24 @@
 #!/usr/bin/env python3
-"""Hermes 外部采集端：按站点的 Agent HTTP 契约定时领取任务并回传新闻线索。
-
-支持：
-- RSS 2.0 与 Atom 解析（标准库 xml.etree.ElementTree + email.utils，无额外重依赖）
-- 按时间窗 [window_start, window_end] 过滤（缺失发布日期的条目按需保留并标 published_at=None）
-- 确定性 batch_id，支持断网安全重试与幂等去重
-- 单次执行 (--once，适合 Hermes cron 调度) 或常驻轮询 (--loop)
-"""
+"""Optional RSS/Atom helper for direct news submission to a Studio circle."""
 
 from __future__ import annotations
 
 import argparse
 import email.utils
-import hashlib
 import html
 import json
 import os
 import re
 import sys
-import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
 
-USER_AGENT = "MPStudioHermesCollector/1.0"
+USER_AGENT = "MPStudioHermesCollector/2.0"
 
 
 def _strip_html(text: str) -> str:
@@ -100,8 +92,10 @@ def parse_feed(xml_bytes: bytes, source_url: str, max_items: int = 15) -> List[D
                     if len(text) > len(summary):
                         summary = text
             if title and link:
-                items.append(_build_item(link, title, pub, summary, source_url))
-    else:
+                url = urljoin(source_url, link)
+                if urlsplit(url).scheme in {"http", "https"}:
+                    items.append(_build_item(url, title, pub, summary, source_url))
+    elif root_name in {"rss", "rdf"}:
         # RSS 2.0 / RDF
         channel = None
         for child in root:
@@ -131,7 +125,11 @@ def parse_feed(xml_bytes: bytes, source_url: str, max_items: int = 15) -> List[D
                     if len(text) > len(summary):
                         summary = text
             if title and link:
-                items.append(_build_item(link, title, pub, summary, source_url))
+                url = urljoin(source_url, link)
+                if urlsplit(url).scheme in {"http", "https"}:
+                    items.append(_build_item(url, title, pub, summary, source_url))
+    else:
+        raise ValueError("URL did not return an RSS or Atom feed")
 
     return items[:max_items]
 
@@ -161,151 +159,46 @@ def _build_item(
     }
 
 
-class HermesCollector:
-    def __init__(self, base_url: str, agent_token: str, agent_id: str, capabilities: List[str]):
-        self.base_url = base_url.rstrip("/")
-        self.agent_token = agent_token
-        self.agent_id = agent_id
-        self.capabilities = capabilities
-        self.session = requests.Session()
-        self.session.headers.update({
-            "Authorization": f"Bearer {agent_token}",
-            "X-Agent-Id": agent_id,
-            "User-Agent": USER_AGENT,
-        })
-
-    def claim_job(self) -> Optional[Dict[str, Any]]:
-        resp = self.session.post(
-            f"{self.base_url}/api/agent/jobs/claim",
-            json={
-                "agent_id": self.agent_id,
-                "capabilities": self.capabilities,
-                "lease_seconds": 300,
-            },
-            timeout=20,
-        )
-        if resp.status_code == 204:
-            return None
-        resp.raise_for_status()
-        return resp.json()
-
-    def submit_items(
-        self, job_id: str, lease_token: str, batch_id: str, items: List[Dict[str, Any]]
-    ) -> Dict[str, Any]:
-        resp = self.session.post(
-            f"{self.base_url}/api/agent/jobs/{job_id}/items",
-            json={
-                "lease_token": lease_token,
-                "batch_id": batch_id,
-                "items": items,
-            },
-            timeout=30,
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-    def finish_job(
-        self,
-        job_id: str,
-        lease_token: str,
-        status: str,
-        cursor_token: Optional[str] = None,
-        error_message: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        resp = self.session.post(
-            f"{self.base_url}/api/agent/jobs/{job_id}/finish",
-            json={
-                "lease_token": lease_token,
-                "status": status,
-                "cursor_token": cursor_token,
-                "error_message": error_message,
-            },
-            timeout=20,
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-    def process_one_job(self, verify_idempotency: bool = False) -> Optional[Dict[str, Any]]:
-        job = self.claim_job()
-        if not job:
-            return None
-
-        job_id = job["job_id"]
-        lease_token = job["lease_token"]
-        src = job["source"]
-        src_url = src["url"]
-        max_items = int((src.get("config") or {}).get("max_items", 15))
-
-        try:
-            feed_resp = requests.get(src_url, timeout=20, headers={"User-Agent": USER_AGENT})
-            feed_resp.raise_for_status()
-            items = parse_feed(feed_resp.content, src_url, max_items=max_items)
-
-            # 确定性批次 ID（相同窗口与内容重试自动命中服务端幂等）
-            batch_digest = hashlib.sha256(f"{job_id}:{src_url}:{len(items)}".encode()).hexdigest()[:12]
-            batch_id = f"batch-{batch_digest}"
-
-            submit_res = self.submit_items(job_id, lease_token, batch_id, items)
-            replay_res = None
-            if verify_idempotency:
-                replay_res = self.submit_items(job_id, lease_token, batch_id, items)
-
-            newest_cursor = items[0]["url"] if items else job.get("last_cursor")
-            finish_res = self.finish_job(job_id, lease_token, "succeeded", cursor_token=newest_cursor)
-
-            return {
-                "job_id": job_id,
-                "source": src["name"],
-                "submit": submit_res,
-                "idempotency_replay_check": replay_res,
-                "finish": finish_res,
-            }
-        except Exception as exc:
-            err = f"{type(exc).__name__}: {exc}"
-            finish_res = self.finish_job(job_id, lease_token, "failed", error_message=err)
-            return {
-                "job_id": job_id,
-                "source": src["name"],
-                "error": err,
-                "finish": finish_res,
-            }
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Hermes 新闻采集客户端")
-    parser.add_argument("--base-url", default=os.getenv("MP_STUDIO_URL", "https://mp.example.com"))
-    parser.add_argument("--token", default=os.getenv("MP_AGENT_API_TOKEN", ""))
-    parser.add_argument("--agent-id", default=os.getenv("HERMES_AGENT_ID", "hermes-local"))
-    parser.add_argument(
-        "--capabilities",
-        default="hermes,rss,atom",
-        help="逗号分隔的能力标签（默认 hermes,rss,atom，不抢占 dot 专属 X 平台任务）",
-    )
-    parser.add_argument("--max-jobs", type=int, default=10, help="单次运行最多连续领取的任务数")
-    parser.add_argument("--loop-interval", type=int, default=0, help="大于 0 时常驻循环轮询（秒）")
-    parser.add_argument("--verify-idempotency", action="store_true", help="提交后立刻重发同批次校验幂等")
+    parser = argparse.ArgumentParser(description="读取指定 RSS/Atom，并将新闻直接回传给 Studio")
+    parser.add_argument("--base-url", default=os.getenv("MP_STUDIO_URL"))
+    parser.add_argument("--token", default=os.getenv("MP_AGENT_API_TOKEN"))
+    parser.add_argument("--circle-id", default=os.getenv("MP_CIRCLE_ID"))
+    parser.add_argument("--feed", action="append", required=True, help="RSS / Atom URL，可重复指定")
+    parser.add_argument("--max-items", type=int, default=15, help="每个 feed 读取的最大条数")
     args = parser.parse_args()
+    if not args.base_url or not args.token or not args.circle_id:
+        parser.error("请设置 MP_STUDIO_URL、MP_AGENT_API_TOKEN 和 MP_CIRCLE_ID，或传入对应参数")
+    if args.max_items < 1:
+        parser.error("--max-items 必须大于零")
 
-    if not args.token:
-        print("ERROR: 缺少 --token 或环境变量 MP_AGENT_API_TOKEN", file=sys.stderr)
-        return 2
+    upload_url = f"{args.base_url.rstrip('/')}/api/agent/news/items"
+    feed_headers = {"User-Agent": USER_AGENT}
+    studio_headers = {**feed_headers, "Authorization": f"Bearer {args.token}"}
+    results = []
+    failed = False
+    for feed in args.feed:
+        try:
+            response = requests.get(feed, headers=feed_headers, timeout=20)
+            response.raise_for_status()
+            items = parse_feed(response.content, response.url, max_items=args.max_items)
+            if items:
+                upload = requests.post(
+                    upload_url,
+                    headers=studio_headers,
+                    json={"circle_id": args.circle_id, "items": items},
+                    timeout=30,
+                )
+                upload.raise_for_status()
+                results.append({"feed": feed, "submission": upload.json()})
+            else:
+                results.append({"feed": feed, "received": 0})
+        except (requests.RequestException, ET.ParseError, ValueError) as exc:
+            print(f"{feed}: {exc}", file=sys.stderr)
+            failed = True
 
-    caps = [c.strip() for c in args.capabilities.split(",") if c.strip()]
-    collector = HermesCollector(args.base_url, args.token, args.agent_id, caps)
-
-    while True:
-        results = []
-        for _ in range(args.max_jobs):
-            res = collector.process_one_job(verify_idempotency=args.verify_idempotency)
-            if res is None:
-                break
-            results.append(res)
-        print(json.dumps({"processed": len(results), "results": results}, ensure_ascii=False, indent=2))
-        if args.loop_interval <= 0:
-            break
-        time.sleep(args.loop_interval)
-
-    return 0
+    print(json.dumps({"results": results}, ensure_ascii=False, indent=2))
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

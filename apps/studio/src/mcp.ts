@@ -1,7 +1,7 @@
 /**
  * Streamable HTTP MCP Server 端点（/mcp）：
  * 同时向 ChatGPT Dot / ChatGPT MCP / Hermes 暴露两类工具：
- * 1. 新闻采集工具：claim_collection_job / submit_collection_items / finish_collection_job / list_active_subscriptions
+ * 1. 新闻采集工具：list_active_subscriptions / submit_news_items
  * 2. 写稿与配图协作工具：list_writing_jobs / get_topic_snapshot / submit_article_draft / upload_article_asset
  *
  * 这样 ChatGPT 或 Hermes 可直接读取你在手机上勾选并冻结好的选题快照，
@@ -17,13 +17,15 @@ import {
 	type PublicSource,
 } from "./services/articles.ts";
 import { decodeBase64ToBytes, storeAssetInR2 } from "./services/assets.ts";
-import { listCirclesWithSubscriptions } from "./services/editor.ts";
+import { listActiveSubscriptionsForAgent } from "./services/editor.ts";
 import {
 	claimJob,
 	finishJob,
 	JobNotFoundError,
 	LeaseConflictError,
+	NewsSubmissionError,
 	submitJobItems,
+	submitNewsItems,
 	type IngestItemInput,
 } from "./services/ingestion.ts";
 
@@ -37,53 +39,42 @@ interface JsonRpcRequest {
 const MCP_TOOLS = [
 	// ---- 采集工具 ----
 	{
-		name: "claim_collection_job",
+		name: "submit_news_items",
 		description:
-			"Atomically claim one due news collection job (e.g. X platform watchlist or RSS/web source). Returns { job: null } if none available.",
+			"Submit news found independently using any search method directly to an active circle. Deduplicates canonical URLs and clusters related events. No job or lease is required.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				agent_id: { type: "string" },
-				capabilities: { type: "array", items: { type: "string" } },
-				lease_seconds: { type: "integer" },
+				circle_id: { type: "string", description: "An active circle ID from list_active_subscriptions." },
+				items: {
+					type: "array",
+					items: {
+						type: "object",
+						properties: {
+							url: { type: "string", description: "Original article or post HTTP(S) URL." },
+							title: { type: "string" },
+							summary: { type: "string" },
+							published_at: { type: ["string", "null"], description: "ISO 8601 UTC timestamp, or null when unknown." },
+							coverage: { type: "string", enum: ["full", "summary_only", "title_only"] },
+							evidence: {
+								type: "array",
+								items: {
+									type: "object",
+									properties: { quote: { type: "string" }, locator: { type: "string" } },
+									required: ["quote"],
+								},
+							},
+						},
+						required: ["url", "title"],
+					},
+				},
 			},
-			required: ["agent_id"],
-		},
-	},
-	{
-		name: "submit_collection_items",
-		description:
-			"Submit a batch of collected news items for a claimed job. Idempotent by batch_id; deduplicates canonical URLs and auto-clusters events.",
-		inputSchema: {
-			type: "object",
-			properties: {
-				job_id: { type: "string" },
-				lease_token: { type: "string" },
-				batch_id: { type: "string" },
-				items: { type: "array", items: { type: "object" } },
-			},
-			required: ["job_id", "lease_token", "batch_id", "items"],
-		},
-	},
-	{
-		name: "finish_collection_job",
-		description:
-			"Finalize a claimed collection job as succeeded (advancing cursor) or failed (keeping recoverable cursor).",
-		inputSchema: {
-			type: "object",
-			properties: {
-				job_id: { type: "string" },
-				lease_token: { type: "string" },
-				status: { type: "string", enum: ["succeeded", "failed"] },
-				cursor_token: { type: ["string", "null"] },
-				error_message: { type: ["string", "null"] },
-			},
-			required: ["job_id", "lease_token", "status"],
+			required: ["circle_id", "items"],
 		},
 	},
 	{
 		name: "list_active_subscriptions",
-		description: "List configured news circles, sources, capabilities, and next run schedules.",
+		description: "List active news circles, their keyword rules, and optional sources to guide your search.",
 		inputSchema: { type: "object", properties: {} },
 	},
 	// ---- 外部 Agent 写稿与配图工具 ----
@@ -324,7 +315,11 @@ export async function handleMcpRequest(
 
 		try {
 			let data: unknown;
-			if (name === "claim_collection_job") {
+			if (name === "submit_news_items") {
+				data = await submitNewsItems(env.DB, args);
+			} else if (name === "list_active_subscriptions") {
+				data = { circles: await listActiveSubscriptionsForAgent(env.DB) };
+			} else if (name === "claim_collection_job") {
 				const claimed = await claimJob(env.DB, {
 					agentId: String(args.agent_id ?? callerIdentity),
 					capabilities: Array.isArray(args.capabilities) ? args.capabilities.map(String) : undefined,
@@ -344,8 +339,6 @@ export async function handleMcpRequest(
 					cursor_token: typeof args.cursor_token === "string" ? args.cursor_token : null,
 					error_message: typeof args.error_message === "string" ? args.error_message : null,
 				});
-			} else if (name === "list_active_subscriptions") {
-				data = { circles: await listCirclesWithSubscriptions(env.DB) };
 			} else if (name === "list_writing_jobs") {
 				data = {
 					jobs: await listWritingJobsForAgent(
@@ -400,6 +393,8 @@ export async function handleMcpRequest(
 					? "LEASE_CONFLICT"
 					: err instanceof JobNotFoundError
 						? "JOB_NOT_FOUND"
+						: err instanceof NewsSubmissionError
+							? err.status === 404 ? "CIRCLE_NOT_FOUND" : "INVALID_PAYLOAD"
 						: "TOOL_ERROR";
 			return rpcResult(body.id, {
 				content: [{ type: "text", text: JSON.stringify({ error: code, message: msg }) }],

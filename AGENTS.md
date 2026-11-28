@@ -1,112 +1,51 @@
-# AGENTS.md — AI Agent Self-Installation & Operations Playbook
+# AGENTS.md — Agent 接入与运行手册
 
-> This file is written specifically for autonomous agents (**Hermes**, **ChatGPT Dot**, MCP clients, and coding agents) given this repository URL to install, configure, and operate the news collection, article drafting, and WeChat draft sync pipelines.
+Cloudflare Studio 提供圈子配置、新闻入库、写稿协作和微信草稿同步队列。Hermes、ChatGPT Dot 和其他 Agent 在各自环境里搜索并回传新闻。
 
-## 1. System Overview & Role Boundaries
+## 连接 Studio
 
-This repository has three independent components:
+- `MP_STUDIO_URL` 是站点地址。先访问 `/health` 确认连通。
+- `MP_AGENT_API_TOKEN` 对应站点的 `AGENT_API_TOKEN`。访问 Agent HTTP 接口或 Streamable HTTP MCP `/mcp` 时使用 `Authorization: Bearer <token>`。
+- 只询问缺失的连接信息。用环境变量或密钥库保存 token，禁止提交 `.env`、`.env.local`、`.env.secrets`、`wechat-publisher.yaml` 或 `*.db`。采集端只使用 `AGENT_API_TOKEN`，编辑和微信发布凭据分别由对应角色使用。
 
-| Component | Path | Responsibility | Auth Role |
-| --- | --- | --- | --- |
-| **Cloudflare Studio & API** | `apps/studio/` | Web reader & light editor, Cron scheduler, D1 storage, private R2 image store, Workflows, HTTP Agent API (`/api/agent/*`), Streamable HTTP MCP (`/mcp`), Publisher Queue (`/api/publisher/*`) | Separate `EDITOR_API_TOKEN`, `AGENT_API_TOKEN`, `PUBLISHER_API_TOKEN` |
-| **Hermes Collector** | `services/collector-hermes/` | Lightweight RSS/Atom collector claiming `hermes,rss,atom` jobs via HTTP | `AGENT_API_TOKEN` |
-| **WeChat Publisher Bridge** | `services/wechat-publisher/` | Runs on a host whose public IP is whitelisted in WeChat MP; pulls submitted draft sync jobs, downloads authorized R2 assets, calls WeChat `stable_token` + `draft/add` / `draft/update` | `PUBLISHER_API_TOKEN` + local WeChat `AppID`/`AppSecret` |
+## 自主搜索与新闻回传
 
-**Security Rules for Agents:**
-- Never request or store `EDITOR_API_TOKEN` or `PUBLISHER_API_TOKEN` inside a collector agent. Collectors ONLY need `AGENT_API_TOKEN`.
-- Never commit `.env`, `.env.local`, `.env.secrets`, `wechat-publisher.yaml`, or `*.db` files.
-- Never hardcode secrets in scripts or cron commands if environment variables or secret stores are available.
+1. 调用 MCP `list_active_subscriptions` 或 HTTP `GET /api/agent/subscriptions`，确认目标圈子的 `id`、描述和关键词。启用的订阅来源、账号清单及附加说明可作为搜索参考。
+2. 根据用户指定的主题、时段和频率，在 Agent 自己的环境里搜索。可用网页搜索、浏览器、社交平台、RSS、新闻 API 或其他可用能力，也可以组合使用。需要定时采集时，在 Agent 侧安排运行。
+3. 选取相关报道。回传可核查的原文 URL 和事实标题，有条件时附上简短摘要及原文证据。发布时间用 ISO 8601 UTC，无法确认时填 `null`。证据须为原文摘录，`locator` 写出出处。
+4. 调用 MCP `submit_news_items` 或 HTTP `POST /api/agent/news/items`，提交 `circle_id` 和 `items`。搜索结束即可回传，整个流程无需领任务、租约或续期。没有相关结果时可以结束本次运行。
 
----
+示例请求体：
 
-## 2. Self-Setup Runbook for **Hermes**
+```json
+{
+  "circle_id": "<从圈子列表取得的 id>",
+  "items": [
+    {
+      "url": "https://example.org/news/project-release",
+      "title": "项目发布新版开发工具",
+      "summary": "新版加入命令行调试功能。",
+      "published_at": null,
+      "coverage": "summary_only",
+      "evidence": [{"quote": "This release adds CLI debugging.", "locator": "Release notes"}]
+    }
+  ]
+}
+```
 
-When the user asks Hermes to set up news collection (and optionally article writing / WeChat publishing) using this repository:
+每条必填 `url` 和 `title`。`coverage` 可用 `full`、`summary_only`、`title_only`。Studio 根据目标圈子的规则筛选标题和摘要，按原文 URL 规范化去重并聚合同一事件。同一材料可出现在多个圈子，重复提交会复用已有材料。
 
-### Required Inputs from User
-Ask the user only for what is missing:
-1. `MP_STUDIO_URL` (e.g. `https://mp.example.com`)
-2. `MP_AGENT_API_TOKEN` (the `AGENT_API_TOKEN` from `apps/studio/.env.secrets`)
-3. *(Optional, only if Hermes also runs the local WeChat draft bridge)* `MP_PUBLISHER_API_TOKEN` and WeChat `AppID`/`AppSecret` (plus confirming the host public IP is in the WeChat MP IP whitelist).
+已有定时采集配置应切换到上述流程。Hermes 如需读取 RSS，可选用 [RSS/Atom 脚本](services/collector-hermes/README.md)。Dot 可直接使用自己的浏览器和搜索工具。
 
-### Step-by-Step Installation (Hermes)
-1. **Clone or locate the repo** and ensure Python 3.10+ with `requests` is installed:
-   ```bash
-   python3 -c "import requests" || pip install requests
-   ```
-2. **Verify connectivity** to the studio site:
-   ```bash
-   curl -fsS "$MP_STUDIO_URL/health"
-   ```
-3. **Verify agent auth & claim contract** (dry run — returns `204` if no pending job, or processes due RSS/Atom jobs):
-   ```bash
-   python3 services/collector-hermes/collector.py \
-     --base-url "$MP_STUDIO_URL" \
-     --token "$MP_AGENT_API_TOKEN" \
-     --agent-id "hermes-collector" \
-     --capabilities "hermes,rss,atom"
-   ```
-   - Do **NOT** pass `dot` or `x_platform` in `--capabilities` unless the user explicitly wants Hermes to handle X platform tasks (otherwise keep `hermes,rss,atom` so ChatGPT Dot owns `dot,x_platform`).
-4. **Register a recurring 15-minute Hermes cron job** that runs the command in step 3.
-   - Because the site's Cloudflare Cron Trigger enqueues due jobs on schedule and returns HTTP `204` when idle, running every 15 minutes consumes zero LLM tokens when idle.
-5. **Collaborating on Writing & Illustration (via MCP or HTTP)**:
-   - Register the Studio MCP server at `$MP_STUDIO_URL/mcp` with header `Authorization: Bearer $MP_AGENT_API_TOKEN` (or call `/api/agent/writing/jobs`, `/api/agent/articles/{id}/snapshot`, `/api/agent/articles/{id}/assets`, `/api/agent/articles/{id}/draft`).
-   - When asked to write an article frozen by the user on the website:
-     1. Call `list_writing_jobs({"status":"awaiting_agent"})` or `get_topic_snapshot({"article_id":"..."})`.
-     2. Write the article grounded strictly in the frozen sources; attach `citation_item_ids` to factual paragraphs and flag missing/contradictory claims in `needs_verification`.
-     3. Upload cover/inline images via `upload_article_asset` (base64 PNG/JPEG) to obtain stable `asset_id`s.
-     4. Call `submit_article_draft` with `article_id`, `base_version`, `title`, `digest`, `cover_asset_id`, `blocks`, and `job_id`.
-6. *(Optional)* **Start the local WeChat Draft Sync Worker** on a WeChat-whitelisted IP host:
-   ```bash
-   cd services/wechat-publisher
-   pip install fastapi uvicorn requests pyyaml pillow
-   python3 -m app.cli probe
-   python3 -m app.cli worker --studio-url "$MP_STUDIO_URL" --token "$MP_PUBLISHER_API_TOKEN"
-   ```
+## 按需写稿与配图
 
----
+1. 调用 `list_writing_jobs({"status":"awaiting_agent"})` 查看待写任务，或通过 `get_topic_snapshot({"article_id":"..."})` 读取指定稿件。
+2. 按冻结选题写稿。以冻结材料中的原文链接、日期、摘要和摘录为事实依据，为事实段落附上 `citation_item_ids`，把待核实或矛盾的说法放进 `needs_verification`。
+3. 按需调用 `upload_article_asset` 上传 PNG/JPEG，使用返回的 `asset_id`。
+4. 调用 `submit_article_draft` 提交 `article_id`、`base_version`、`title`、`digest`、`blocks`，有封面时附 `cover_asset_id`，有写稿任务时附 `job_id`。遇到并发编辑，站点会保存候选版本供编辑选择。
 
-## 3. Self-Setup Runbook for **ChatGPT Dot**
+HTTP 对应接口为 `GET /api/agent/writing/jobs`、`GET /api/agent/articles/{id}/snapshot`、`POST /api/agent/articles/{id}/assets`、`POST /api/agent/articles/{id}/draft`。
 
-When the user hands this repository URL + `MP_STUDIO_URL` + `AGENT_API_TOKEN` to **ChatGPT Dot**:
+## 可选的微信草稿同步服务
 
-### Step 1: Connect Streamable HTTP MCP Server
-- **Endpoint**: `<MP_STUDIO_URL>/mcp`
-- **Transport**: Streamable HTTP (JSON-RPC 2.0 via `POST /mcp`)
-- **Authentication Header**: `Authorization: Bearer <AGENT_API_TOKEN>`
-- Verify connection by calling `tools/list`. Expected 8 tools:
-  - Collection: `claim_collection_job`, `submit_collection_items`, `finish_collection_job`, `list_active_subscriptions`
-  - Writing & Assets: `list_writing_jobs`, `get_topic_snapshot`, `upload_article_asset`, `submit_article_draft`
-
-### Step 2: Configure Hourly X-Platform Collection Automation
-Create a recurring hourly task in Dot following this exact loop:
-1. Call `claim_collection_job({"agent_id": "chatgpt-dot", "capabilities": ["dot", "x_platform"], "lease_seconds": 600})`.
-2. If `job` is `null`, stop immediately.
-3. Inspect `job.source.config.handles`, `job.source.config.instructions`, `job.window_start`, `job.window_end`, and `job.keywords`.
-4. Browse X for high-signal AI announcements, releases, benchmarks, and developer posts from those accounts within the window.
-5. For each item, prepare:
-   - `url`: canonical `https://x.com/<handle>/status/<id>`
-   - `title`: concise factual headline (Chinese preferred)
-   - `published_at`: exact ISO-8601 UTC timestamp, or `null` if unknown (never fabricate dates)
-   - `summary`: 1–2 factual sentences
-   - `evidence`: `[{"quote": "<exact excerpt>", "locator": "x.com/<handle>"}]`
-   - `coverage`: `"summary_only"` or `"full"`
-6. Call `submit_collection_items` with a deterministic `batch_id` (e.g. `dot-<job_id>-01`). Safe to retry on network errors.
-7. Call `finish_collection_job` with `status: "succeeded"` (or `status: "failed"` + `error_message` if blocked/unavailable so the window cursor stays recoverable).
-
-### Step 3: On-Demand Article Writing & Illustration
-When the user pastes an `article_id` (or asks Dot to check pending writing jobs):
-1. Call `list_writing_jobs({"status": "awaiting_agent"})` or `get_topic_snapshot({"article_id": "<id>"})`.
-2. Read the frozen `topic` brief and `snapshot_inputs` (original URLs, dates, summaries, quotes).
-3. Draft structured `blocks` (`heading`, `paragraph`, `quote`, `list`, `image`) preserving `citation_item_ids` on factual paragraphs.
-4. Generate cover / inline images if requested and upload via `upload_article_asset` (`purpose: "cover" | "body"`, `mime_type`, `content_base64`).
-5. Submit via `submit_article_draft` (passing `base_version` from `current_version` and optional `job_id`). If the user edited concurrently, the site safely saves your draft as a candidate version without overwriting user edits.
-
----
-
-## 4. Contract Summary (HTTP + MCP Parity)
-
-- `POST /api/agent/jobs/claim` -> `200` with lease & source config, or `204` when idle
-- `POST /api/agent/jobs/{id}/items` -> `200` idempotent by `batch_id`, or `409` on expired/stolen lease
-- `POST /api/agent/jobs/{id}/finish` -> `200` idempotent; advances window cursor only on `succeeded`
-- `GET /api/agent/writing/jobs` / `GET /api/agent/articles/{id}/snapshot` / `POST /api/agent/articles/{id}/assets` / `POST /api/agent/articles/{id}/draft`
+仅在用户要求配置微信同步时使用 `services/wechat-publisher`。服务运行在微信 MP IP 白名单内，通过独立的 `PUBLISHER_API_TOKEN` 连接 Studio，微信 AppID 和 AppSecret 保存在本地发布端。配置后运行 `python -m app.cli probe`，再按[发布服务指南](services/wechat-publisher/README.md)启动监听。
