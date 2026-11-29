@@ -23,7 +23,7 @@ import {
 	readAssetResponse,
 	storeAssetInR2,
 } from "./services/assets.ts";
-import { CollectionGuideError, getCollectionGuide } from "./services/collection-guide.ts";
+import { CollectionGuideError, getCollectionGuide, listCollectionMethodsForEditor } from "./services/collection-guide.ts";
 import {
 	addSourceSubscription,
 	createCircle,
@@ -266,6 +266,13 @@ export default {
 				// -- 圈子、来源与调度 --
 				if (path === "/api/editor/circles" && method === "GET") {
 					return jsonResponse({ circles: await listCirclesWithSubscriptions(env.DB) });
+				}
+
+				const collectionMethodsMatch = path.match(/^\/api\/editor\/circles\/([^/]+)\/collection-methods$/);
+				if (collectionMethodsMatch && method === "GET") {
+					return jsonResponse(await listCollectionMethodsForEditor(
+						env.DB, decodeURIComponent(collectionMethodsMatch[1]), Number(url.searchParams.get("offset") ?? 0),
+					));
 				}
 
 				if (path === "/api/editor/circles" && method === "POST") {

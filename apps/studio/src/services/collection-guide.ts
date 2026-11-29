@@ -8,6 +8,7 @@ export const MAX_GUIDE_METHODS = 8;
 const HISTORY_DAYS = 30;
 const DISCOVERY_DAYS = 7;
 const MINUTES_PER_DAY = 1440;
+const EDITOR_METHODS_PAGE_SIZE = 20;
 const CREDENTIAL_PARAM = /^(authorization|.*(?:token|password|secret)|api[-_]?key|key|signature|sig|x-amz-credential)$/i;
 
 type Method = typeof COLLECTION_METHODS[number];
@@ -233,5 +234,55 @@ export async function getCollectionGuide(
 			...guide.map((row) => ({ ...row, origin: "agent" as const })),
 			...fallback.map((row) => ({ ...row, origin: "subscription" as const })),
 		],
+	};
+}
+
+export async function listCollectionMethodsForEditor(db: D1Database, circleId: string, offset: number) {
+	if (!Number.isSafeInteger(offset) || offset < 0) {
+		throw new CollectionGuideError("offset must be a non-negative integer");
+	}
+	const circle = await db.prepare("SELECT id FROM circles WHERE id = ?").bind(circleId).first();
+	if (!circle) throw new CollectionGuideError("News circle not found", 404);
+
+	const cutoff = addMinutesUtcIso(nowUtcIso(), -HISTORY_DAYS * MINUTES_PER_DAY);
+	const page = await db.prepare(
+		`WITH attempts AS (
+			SELECT method_id, outcome, observed_at, agent_id, query_used, result_url,
+			       ROW_NUMBER() OVER (PARTITION BY method_id ORDER BY observed_at DESC, run_id DESC) AS recency
+			FROM collection_observations WHERE circle_id = ? AND observed_at >= ?
+		)
+		SELECT m.id, m.source_name, m.method, m.endpoint, m.query_template_json,
+		       COUNT(*) FILTER (WHERE a.outcome IN ('found', 'no_updates')) AS verified_runs,
+		       COUNT(*) FILTER (WHERE a.outcome = 'found') AS found_runs,
+		       MAX(a.observed_at) FILTER (WHERE a.outcome IN ('found', 'no_updates')) AS last_verified_at,
+		       MAX(a.observed_at) FILTER (WHERE a.outcome = 'found') AS last_found_at,
+		       MAX(a.observed_at) FILTER (WHERE a.recency = 1) AS latest_attempt_at,
+		       MAX(a.outcome) FILTER (WHERE a.recency = 1) AS latest_outcome,
+		       MAX(a.agent_id) FILTER (WHERE a.recency = 1) AS latest_agent_id,
+		       MAX(a.query_used) FILTER (WHERE a.recency = 1) AS latest_query_used,
+		       MAX(a.result_url) FILTER (WHERE a.recency = 1 AND a.outcome = 'found') AS latest_result_url
+		FROM attempts a JOIN collection_methods m ON m.id = a.method_id
+		GROUP BY m.id
+		ORDER BY latest_attempt_at DESC, m.source_name COLLATE NOCASE, m.id
+		LIMIT ? OFFSET ?`,
+	).bind(circleId, cutoff, EDITOR_METHODS_PAGE_SIZE + 1, offset).all<
+		Omit<LearnedMethodRow, "last_verified_at"> & {
+			last_verified_at: string | null;
+			last_found_at: string | null;
+			latest_attempt_at: string;
+			latest_outcome: Outcome;
+			latest_agent_id: string;
+			latest_query_used: string | null;
+			latest_result_url: string | null;
+		}
+	>();
+
+	return {
+		history_days: HISTORY_DAYS,
+		page_size: EDITOR_METHODS_PAGE_SIZE,
+		methods: page.results.slice(0, EDITOR_METHODS_PAGE_SIZE).map(({ query_template_json, ...row }) => ({
+			...row, query_template: JSON.parse(query_template_json) as Record<string, string>,
+		})),
+		next_offset: page.results.length > EDITOR_METHODS_PAGE_SIZE ? offset + EDITOR_METHODS_PAGE_SIZE : null,
 	};
 }

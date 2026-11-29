@@ -703,6 +703,22 @@ textarea.field {
   margin-bottom: 12px;
 }
 
+.settings-tabs { flex-wrap: wrap; margin-bottom: 14px; }
+.collection-guide-toolbar select.field { flex: 1; min-width: 0; }
+.collection-method { overflow-wrap: anywhere; }
+
+.collection-method-details {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 5px 12px;
+  margin: 10px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.collection-method-details dt { color: var(--muted); }
+.collection-method-details dd { margin: 0; }
+
 .evidence-card {
   border: 1px solid var(--line);
   background: var(--surface-subtle);

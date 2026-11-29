@@ -1192,7 +1192,7 @@
     }
   }
 
-  // ---- 设置抽屉（来源管理、历史采集日志和 MCP 接入） ----
+  // ---- 设置抽屉 ----
   async function openSettings() {
     document.getElementById("settings-overlay").classList.remove("hidden");
     await renderSettingsContent();
@@ -1202,14 +1202,92 @@
     document.getElementById("settings-overlay").classList.add("hidden");
   }
 
+  function renderCollectionMethod(method, historyDays) {
+    const methodLabels = { feed: "RSS / Atom", api: "API", browser: "浏览器", web_search: "网页搜索" };
+    const outcomeLabels = {
+      found: ["ok", "找到线索"],
+      no_updates: ["", "本轮无更新"],
+      access_blocked: ["warn", "访问受限"],
+      error: ["err", "采集失败"],
+    };
+    const [badgeClass, outcome] = outcomeLabels[method.latest_outcome];
+    const queryTemplate = Object.entries(method.query_template).map(([key, value]) => `${key}=${value}`).join(" · ");
+    const attemptTime = method.latest_attempt_at === method.last_verified_at ? "" : ` · ${esc(fmtBJ(method.latest_attempt_at))}`;
+    return `<section class="side-panel-card collection-method">
+      <div class="row between">
+        <strong>${esc(method.source_name)}</strong>
+        <span class="badge ${badgeClass}">${outcome}</span>
+      </div>
+      <dl class="collection-method-details">
+        <dt>采集方式</dt><dd>${methodLabels[method.method]}</dd>
+        <dt>入口</dt><dd><code>${esc(method.endpoint)}</code></dd>
+        ${queryTemplate ? `<dt>查询模板</dt><dd><code>${esc(queryTemplate)}</code></dd>` : ""}
+        ${method.latest_query_used ? `<dt>最近查询</dt><dd><code>${esc(method.latest_query_used)}</code></dd>` : ""}
+        <dt>最近验证</dt><dd>${method.last_verified_at ? esc(fmtBJ(method.last_verified_at)) : "暂无成功验证"}</dd>
+        <dt>最近尝试</dt><dd>${esc(method.latest_agent_id)}${attemptTime}</dd>
+        <dt>近 ${historyDays} 天</dt><dd>验证 ${method.verified_runs} 次 · 找到线索 ${method.found_runs} 次</dd>
+        ${method.last_found_at && method.latest_outcome !== "found" ? `<dt>上次找到</dt><dd>${esc(fmtBJ(method.last_found_at))}</dd>` : ""}
+        ${method.latest_result_url ? `<dt>本轮线索</dt><dd><a href="${esc(method.latest_result_url)}" target="_blank" rel="noopener">打开原文 ↗</a></dd>` : ""}
+      </dl>
+    </section>`;
+  }
+
+  function renderCollectionGuidePanel(body) {
+    if (!state.circles.length) {
+      body.innerHTML = '<p class="muted">暂无圈子。</p>';
+      return;
+    }
+    body.innerHTML = `<div class="row collection-guide-toolbar">
+      <label for="guide-circle-select">圈子</label>
+      <select id="guide-circle-select" class="field">
+        ${state.circles.map((circle) => `<option value="${esc(circle.id)}">${esc(circle.name)}</option>`).join("")}
+      </select>
+      <button id="guide-refresh" class="btn sm" type="button">刷新</button>
+    </div>
+    <p class="muted">时间为北京时间。产出次数来自 Agent 回传的采集观测。</p>
+    <div id="guide-method-results"></div>`;
+
+    const picker = body.querySelector("#guide-circle-select");
+    const results = body.querySelector("#guide-method-results");
+    if (state.circles.some((circle) => circle.id === state.activeCircleId)) picker.value = state.activeCircleId;
+    let requestId = 0;
+    async function loadPage(offset = 0) {
+      const request = ++requestId;
+      results.innerHTML = '<p class="muted" role="status">正在读取采集方式…</p>';
+      try {
+        const page = await api(`/api/editor/circles/${encodeURIComponent(picker.value)}/collection-methods?offset=${offset}`);
+        if (request !== requestId || !results.isConnected) return;
+        const methods = page.methods.map((method) => renderCollectionMethod(method, page.history_days)).join("");
+        const previous = offset > 0
+          ? `<button class="btn sm" type="button" data-guide-offset="${Math.max(0, offset - page.page_size)}">上一页</button>` : "";
+        const next = page.next_offset === null ? ""
+          : `<button class="btn sm" type="button" data-guide-offset="${page.next_offset}">下一页</button>`;
+        results.innerHTML = (methods || `<p class="muted">这个圈子近 ${page.history_days} 天暂无采集观测。</p>`)
+          + (previous || next ? `<div class="row">${previous}${next}</div>` : "");
+      } catch (error) {
+        if (request !== requestId || !results.isConnected) return;
+        results.innerHTML = `<p class="muted" role="alert">读取失败：${esc(error.message)}</p>`;
+      }
+    }
+    picker.addEventListener("change", () => loadPage());
+    body.querySelector("#guide-refresh").addEventListener("click", () => loadPage());
+    results.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-guide-offset]");
+      if (button) loadPage(Number(button.dataset.guideOffset));
+    });
+    return loadPage();
+  }
+
   async function renderSettingsContent() {
     const body = document.getElementById("settings-body");
+    const tab = state.settingsTab;
     document.querySelectorAll("[data-stab]").forEach((el) => {
-      el.classList.toggle("active", el.getAttribute("data-stab") === state.settingsTab);
+      el.classList.toggle("active", el.getAttribute("data-stab") === tab);
     });
 
-    if (state.settingsTab === "sources") {
+    if (tab === "sources") {
       await loadCircles();
+      if (state.settingsTab !== tab) return;
       body.innerHTML =
         '<p class="muted">启用的来源会作为 Agent 的搜索参考。</p>' +
         state.circles
@@ -1252,8 +1330,11 @@
           await renderSettingsContent();
         });
       });
-    } else if (state.settingsTab === "jobs") {
+    } else if (tab === "guide") {
+      await renderCollectionGuidePanel(body);
+    } else if (tab === "jobs") {
       const data = await api("/api/editor/jobs?limit=25");
+      if (state.settingsTab !== tab) return;
       body.innerHTML = (data.jobs || [])
         .map(
           (j) =>

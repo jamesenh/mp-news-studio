@@ -181,8 +181,9 @@ export function renderStudioHtml(siteDomain: string): string {
         <strong style="font-size:16px">来源、任务与 MCP 设置</strong>
         <button id="btn-close-settings" class="btn sm">关闭</button>
       </div>
-      <div class="nav-seg" style="margin-bottom:14px">
+      <div class="nav-seg settings-tabs">
         <button data-stab="sources" class="active">订阅来源</button>
+        <button data-stab="guide">采集指南</button>
         <button data-stab="jobs">历史采集日志</button>
         <button data-stab="mcp">MCP 接入</button>
       </div>
