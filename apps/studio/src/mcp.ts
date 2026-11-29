@@ -2,21 +2,23 @@
  * Streamable HTTP MCP Server 端点（/mcp）：
  * 同时向 ChatGPT Dot / ChatGPT MCP / Hermes 暴露两类工具：
  * 1. 新闻采集工具：list_active_subscriptions / get_collection_guide / submit_news_items
- * 2. 写稿与配图协作工具：list_writing_jobs / get_topic_snapshot / submit_article_draft / upload_article_asset
+ * 2. 写稿与配图协作工具：list_writing_jobs / get_topic_snapshot / submit_article_draft / upload_article_asset / get_article_asset
  *
  * 这样 ChatGPT 或 Hermes 可直接读取你在手机上勾选并冻结好的选题快照，
  * 复用反 AI 检测写作 skill 或自有额度写稿与生图，再安全回传到站点（受版本锁与候选版本机制保护）。
  */
 
+import { Buffer } from "node:buffer";
 import type { ArticleBlock } from "./lib/ai_provider.ts";
 import { jsonResponse } from "./lib/http.ts";
 import { makeId, nowUtcIso } from "./lib/time.ts";
 import {
+	ArticleVersionNotFoundError,
 	getArticleDetail,
 	saveArticleVersion,
 	type PublicSource,
 } from "./services/articles.ts";
-import { decodeBase64ToBytes, storeAssetInR2 } from "./services/assets.ts";
+import { decodeBase64ToBytes, readAssetResponse, storeAssetInR2 } from "./services/assets.ts";
 import {
 	COLLECTION_METHODS,
 	COLLECTION_OUTCOMES,
@@ -144,11 +146,12 @@ const MCP_TOOLS = [
 	{
 		name: "get_topic_snapshot",
 		description:
-			"Read an article's frozen topic brief, selected source materials (original URLs, dates, summaries, evidence quotes), and current draft version.",
+			"Read an article's frozen topic brief (including writing_requirements), selected source materials, and current draft. For a revision, pass version to also receive the exact base draft in requested_draft.",
 		inputSchema: {
 			type: "object",
 			properties: {
 				article_id: { type: "string" },
+				version: { type: "integer", minimum: 1, description: "Optional exact draft version to revise." },
 			},
 			required: ["article_id"],
 		},
@@ -170,14 +173,27 @@ const MCP_TOOLS = [
 		},
 	},
 	{
+		name: "get_article_asset",
+		description: "Read an existing cover or inline image belonging to this article. Use the asset_id from the draft to inspect the original image before revising it.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				article_id: { type: "string" },
+				asset_id: { type: "string" },
+			},
+			required: ["article_id", "asset_id"],
+		},
+	},
+	{
 		name: "submit_article_draft",
 		description:
-			"Submit a structured draft written by ChatGPT or Hermes for an article. Preserves citation_item_ids for fact traceability. If the editor modified the article concurrently, saves safely as a candidate version instead of overwriting.",
+			"Submit a structured draft with citation_item_ids. Set as_candidate to true for an editorial revision that must be reviewed before becoming the current version. Concurrent edits also cause the draft to be saved as a candidate.",
 		inputSchema: {
 			type: "object",
 			properties: {
 				article_id: { type: "string" },
 				base_version: { type: "integer" },
+				as_candidate: { type: "boolean", description: "Save as a candidate based on the exact base_version." },
 				title: { type: "string" },
 				digest: { type: "string" },
 				cover_asset_id: { type: ["string", "null"] },
@@ -229,14 +245,14 @@ export async function listWritingJobsForAgent(
 		statusFilter === "all"
 			? `SELECT gj.id AS job_id, gj.status AS job_status, gj.job_type, gj.article_id, gj.topic_id,
 			          gj.base_version, gj.created_at, t.title AS topic_title, t.angle, t.audience,
-			          t.article_type, t.image_requirements, a.current_version
+			          t.article_type, t.image_requirements, t.writing_requirements, a.current_version
 			   FROM generation_jobs gj
 			   LEFT JOIN topics t ON t.id = gj.topic_id
 			   LEFT JOIN articles a ON a.id = gj.article_id
 			   ORDER BY gj.created_at DESC LIMIT ?`
 			: `SELECT gj.id AS job_id, gj.status AS job_status, gj.job_type, gj.article_id, gj.topic_id,
 			          gj.base_version, gj.created_at, t.title AS topic_title, t.angle, t.audience,
-			          t.article_type, t.image_requirements, a.current_version
+			          t.article_type, t.image_requirements, t.writing_requirements, a.current_version
 			   FROM generation_jobs gj
 			   LEFT JOIN topics t ON t.id = gj.topic_id
 			   LEFT JOIN articles a ON a.id = gj.article_id
@@ -263,6 +279,7 @@ export async function submitExternalAgentDraft(
 		blocks: Array<Partial<ArticleBlock>>;
 		public_sources?: PublicSource[];
 		job_id?: string;
+		as_candidate?: boolean;
 	},
 ) {
 	const normalizedBlocks: ArticleBlock[] = (args.blocks ?? []).map((b) => ({
@@ -295,6 +312,7 @@ export async function submitExternalAgentDraft(
 		public_sources: args.public_sources,
 		created_by: `agent:${callerIdentity}`,
 		mode: "background",
+		as_candidate: args.as_candidate,
 	});
 
 	if (args.job_id) {
@@ -398,7 +416,11 @@ export async function handleMcpRequest(
 					),
 				};
 			} else if (name === "get_topic_snapshot") {
-				const detail = await getArticleDetail(env.DB, String(args.article_id ?? ""));
+				const version = args.version;
+				if (version !== undefined && (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1)) {
+					throw new Error("version must be a positive integer");
+				}
+				const detail = await getArticleDetail(env.DB, String(args.article_id ?? ""), version);
 				if (!detail) throw new Error(`Article '${args.article_id}' not found`);
 				data = detail;
 			} else if (name === "upload_article_asset") {
@@ -411,10 +433,25 @@ export async function handleMcpRequest(
 					prompt: typeof args.prompt === "string" ? args.prompt : null,
 				});
 				data = { asset_id: stored.id, r2_key: stored.r2_key, mime_type: stored.mime_type };
+			} else if (name === "get_article_asset") {
+				const assetId = String(args.asset_id ?? "");
+				const asset = await readAssetResponse(env, assetId, String(args.article_id ?? ""));
+				if (!asset) throw new Error(`Asset '${assetId}' not found for this article`);
+				const mimeType = asset.headers.get("Content-Type") ?? "";
+				if (!mimeType.startsWith("image/")) throw new Error("Asset is not an image");
+				return rpcResult(body.id, {
+					content: [{ type: "image", mimeType, data: Buffer.from(await asset.arrayBuffer()).toString("base64") }],
+				});
 			} else if (name === "submit_article_draft") {
+				const asCandidate = args.as_candidate === true;
+				const baseVersion = Number(args.base_version ?? (asCandidate ? NaN : 1));
+				if (asCandidate && (!Number.isSafeInteger(baseVersion) || baseVersion < 1)) {
+					throw new Error("A positive base_version is required for a candidate revision");
+				}
 				data = await submitExternalAgentDraft(env, callerIdentity, {
 					article_id: String(args.article_id ?? ""),
-					base_version: Number(args.base_version ?? 1),
+					base_version: baseVersion,
+					as_candidate: asCandidate,
 					title: String(args.title ?? ""),
 					digest: typeof args.digest === "string" ? args.digest : "",
 					cover_asset_id:
@@ -445,6 +482,8 @@ export async function handleMcpRequest(
 						? "JOB_NOT_FOUND"
 						: err instanceof NewsSubmissionError || err instanceof CollectionGuideError
 							? err.status === 404 ? "CIRCLE_NOT_FOUND" : "INVALID_PAYLOAD"
+						: err instanceof ArticleVersionNotFoundError
+							? "VERSION_NOT_FOUND"
 						: "TOOL_ERROR";
 			return rpcResult(body.id, {
 				content: [{ type: "text", text: JSON.stringify({ error: code, message: msg }) }],

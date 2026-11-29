@@ -111,9 +111,9 @@ export async function getAssetMeta(db: D1Database, assetId: string): Promise<Sto
 	return row ?? null;
 }
 
-export async function readAssetResponse(env: Env, assetId: string): Promise<Response | null> {
+export async function readAssetResponse(env: Env, assetId: string, articleId?: string): Promise<Response | null> {
 	const meta = await getAssetMeta(env.DB, assetId);
-	if (!meta) return null;
+	if (!meta || (articleId !== undefined && meta.article_id !== articleId)) return null;
 
 	const obj = await env.ASSETS_BUCKET.get(meta.r2_key);
 	if (!obj) return null;

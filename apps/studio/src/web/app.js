@@ -16,6 +16,8 @@
     // 稿件页
     articles: [],
     currentArticle: null,
+    candidatePreviewVersion: null,
+    reviewDrafts: new Map(),
     articleMode: "preview", // preview | edit
     mobileReviewPane: "preview", // preview | sources | edit
     draftBlocks: [],
@@ -534,6 +536,8 @@
     const ids = Array.from(state.selectedItems.keys());
     const angle = document.getElementById("compose-angle").value.trim() || "基于所选动态的深度解读";
     const audience = document.getElementById("compose-audience").value.trim();
+    const requirementsInput = document.getElementById("compose-writing-requirements");
+    const writingRequirements = requirementsInput.value.trim();
 
     const res = await api("/api/editor/topics", {
       method: "POST",
@@ -543,20 +547,24 @@
         angle,
         audience,
         article_type: document.getElementById("compose-type").value,
+        writing_requirements: writingRequirements,
         execution_mode: mode,
       }),
     });
 
+    requirementsInput.value = "";
     state.selectedItems.clear();
     updateTray();
     renderFeed();
 
     if (mode === "external_agent") {
-      const promptText =
-        `请通过 ${location.host} 的 MCP 工具处理待写稿件：\n` +
-        `1. 调用 get_topic_snapshot({"article_id": "${res.article_id}"}) 读取我刚冻结的 ${ids.length} 条新闻原文与证据快照；\n` +
-        `2. 按角度「${angle}」使用反 AI 检测写作风格成稿（保留每段 citation_item_ids 引用），并准备封面与配图；\n` +
-        `3. 调用 upload_article_asset 上传图片，最后调用 submit_article_draft（article_id="${res.article_id}", base_version=1, job_id="${res.job_id}"）回传网站供我预览和存草稿箱。`;
+      const promptText = [
+        `请通过 ${location.origin}/mcp 处理待写稿件。`,
+        `1. 调用 get_topic_snapshot(${JSON.stringify({ article_id: res.article_id })})，读取选题、写作要求和冻结的原文证据。`,
+        `2. 按角度「${angle}」和写作要求成稿，为事实段落保留 citation_item_ids 引用，并准备封面与配图。`,
+        `3. 用 upload_article_asset 上传图片，再用 submit_article_draft 回传（article_id="${res.article_id}", base_version=${res.current_version}, job_id="${res.job_id}"）。`,
+        writingRequirements && `\n【写作要求】\n${writingRequirements}`,
+      ].filter(Boolean).join("\n");
 
       document.getElementById("compose-form-box").classList.add("hidden");
       document.getElementById("compose-result-box").classList.remove("hidden");
@@ -653,6 +661,7 @@
       api("/api/editor/articles/" + encodeURIComponent(articleId) + "/publish-operations"),
     ]);
     state.currentArticle = detail;
+    state.candidatePreviewVersion = null;
     state.publishOps = opsData.operations || [];
     state.draftBlocks = JSON.parse(JSON.stringify(detail.current?.blocks || []));
     state.coverAssetId = detail.current?.cover_asset_id || null;
@@ -700,50 +709,85 @@
   }
 
   function setArticleMode(mode) {
+    state.candidatePreviewVersion = null;
     state.articleMode = mode;
     if (mode === "edit") state.mobileReviewPane = "edit";
     else state.mobileReviewPane = "preview";
     renderArticleReview();
   }
 
+  function updateReviewPaneVisibility() {
+    const showSources = state.mobileReviewPane === "sources";
+    const isMobile = window.innerWidth <= 900;
+    document.getElementById("review-main-pane").classList.toggle("side-pane-mobile-hidden", isMobile && showSources);
+    document.getElementById("review-side-pane").classList.toggle("side-pane-mobile-hidden", isMobile && !showSources);
+  }
+
+  let articleRenderId = 0;
   async function renderArticleReview() {
     const a = state.currentArticle;
     if (!a) return;
+    const renderId = ++articleRenderId;
+    const candidate = (a.candidates || []).find((v) => v.version === state.candidatePreviewVersion);
+    state.candidatePreviewVersion = candidate?.version ?? null;
+    const shownVersion = candidate || a.current;
 
-    document.getElementById("rev-title").textContent = a.current?.title || a.id;
-    document.getElementById("rev-ver").textContent = "v" + a.current_version;
+    document.getElementById("rev-title").textContent = shownVersion?.title || a.id;
+    const versionBadge = document.getElementById("rev-ver");
+    versionBadge.textContent = "v" + (shownVersion?.version ?? a.current_version) + (candidate ? " 候选" : "");
+    versionBadge.classList.toggle("warn", Boolean(candidate));
+    versionBadge.classList.toggle("ok", !candidate);
     document.getElementById("seg-preview").classList.toggle("active", state.articleMode === "preview");
     document.getElementById("seg-edit").classList.toggle("active", state.articleMode === "edit");
 
     // 微信同步按钮文案（已同步过显示「更新微信草稿」，否则「存入微信草稿箱」）
     const syncedOp = state.publishOps.find((o) => o.draft_media_id);
     const pubLabel = syncedOp ? "更新微信草稿" : "存入微信草稿箱";
-    document.getElementById("btn-sync-wechat").textContent = pubLabel;
-    document.getElementById("mbtn-sync").textContent = pubLabel;
+    for (const id of ["btn-sync-wechat", "mbtn-sync"]) {
+      const button = document.getElementById(id);
+      button.textContent = pubLabel;
+      button.disabled = Boolean(candidate);
+    }
 
     // 候选版本横幅
     const candEl = document.getElementById("candidate-strip");
     if ((a.candidates || []).length > 0) {
-      const c = a.candidates[0];
+      const c = candidate || a.candidates[0];
       candEl.classList.remove("hidden");
       candEl.innerHTML =
         '<div>✨ <strong>' +
         esc(c.created_by) +
         "</strong> 回传了新候选版本 <strong>v" +
         c.version +
-        "</strong>（未覆盖你当前 v" +
+        "</strong> · 当前 v" +
         a.current_version +
-        "）</div>" +
-        '<button class="btn primary sm" id="btn-adopt-cand">采纳 v' +
+        '</div><div class="row">' +
+        '<button type="button" class="btn sm" id="btn-preview-cand">' +
+        (candidate ? "查看当前版" : "预览 v" + c.version) +
+        '</button><button type="button" class="btn primary sm" id="btn-adopt-cand">采纳 v' +
         c.version +
-        "</button>";
-      candEl.querySelector("#btn-adopt-cand").addEventListener("click", async () => {
-        await api("/api/editor/articles/" + encodeURIComponent(a.id) + "/adopt-version", {
-          method: "POST",
-          body: JSON.stringify({ version: c.version }),
-        });
-        toast("已采纳候选版本 v" + c.version);
-        await openArticle(a.id);
+        "</button></div>";
+      candEl.querySelector("#btn-preview-cand").addEventListener("click", () => {
+        state.candidatePreviewVersion = candidate ? null : c.version;
+        state.articleMode = "preview";
+        state.mobileReviewPane = "preview";
+        renderArticleReview();
+      });
+      candEl.querySelector("#btn-adopt-cand").addEventListener("click", async (event) => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        try {
+          await api("/api/editor/articles/" + encodeURIComponent(a.id) + "/adopt-version", {
+            method: "POST",
+            body: JSON.stringify({ version: c.version, base_version: a.current_version }),
+          });
+          toast("已采纳候选版本 v" + c.version);
+          await openArticle(a.id);
+        } catch (error) {
+          toast(error.message, true);
+        } finally {
+          button.disabled = false;
+        }
       });
     } else {
       candEl.classList.add("hidden");
@@ -752,33 +796,197 @@
     // 主区：微信仿真预览 vs 轻编辑
     const mainPane = document.getElementById("review-main-pane");
     const sidePane = document.getElementById("review-side-pane");
-    const isMobile = window.innerWidth <= 900;
-    mainPane.classList.toggle("side-pane-mobile-hidden", isMobile && state.mobileReviewPane === "sources");
-    sidePane.classList.toggle("side-pane-mobile-hidden", isMobile && state.mobileReviewPane !== "sources");
+    updateReviewPaneVisibility();
 
     if (state.articleMode === "preview") {
-      await renderWeChatPreviewPane(mainPane, a);
+      await renderWeChatPreviewPane(mainPane, a, candidate, renderId);
     } else {
-      await renderLightEditorPane(mainPane, a);
+      await renderLightEditorPane(mainPane, a, renderId);
     }
 
-    renderReviewSidebar(sidePane, a);
+    if (renderId === articleRenderId && state.currentArticle === a) renderReviewSidebar(sidePane, a);
   }
 
-  async function renderWeChatPreviewPane(container, a) {
-    const cur = a.current || { title: "", digest: "", blocks: [] };
+  function getReviewDraft(articleId, version) {
+    const storageKey = "mp_review_draft:" + articleId + ":" + version;
+    if (!state.reviewDrafts.has(storageKey)) {
+      const draft = { storageKey, notes: new Map(), expanded: new Set(), showPrompt: false };
+      try {
+        const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
+        for (const [key, text] of Object.entries(saved)) {
+          if (typeof text === "string") draft.notes.set(key, text);
+        }
+      } catch {}
+      state.reviewDrafts.set(storageKey, draft);
+    }
+    return state.reviewDrafts.get(storageKey);
+  }
+
+  function saveReviewDraft(draft) {
+    try {
+      if (draft.notes.size > 0) {
+        localStorage.setItem(draft.storageKey, JSON.stringify(Object.fromEntries(draft.notes)));
+      } else {
+        localStorage.removeItem(draft.storageKey);
+      }
+    } catch {}
+  }
+
+  function renderReviewNote(draft, target) {
+    const text = draft.notes.get(target.key) || "";
+    const label = target.isImage ? "图片建议" : "本段建议";
+    const placeholder = target.isImage ? "比如，放大图中文字，或补充图注。" : "比如，开头直接给出结论。";
+    return (
+      '<details class="review-note" data-review-section="' + esc(target.key) + '"' +
+      (draft.expanded.has(target.key) ? " open" : "") + ">" +
+      '<summary aria-label="' + esc(target.label + "修改建议") + '">' + label +
+      ' <span class="badge brand review-note-saved' + (text.trim() ? "" : " hidden") + '">已记录</span></summary>' +
+      '<textarea class="field" rows="2" data-review-note="' + esc(target.key) +
+      '" aria-label="' + esc(target.label + "修改建议") + '" placeholder="' + placeholder + '">' +
+      esc(text) + "</textarea></details>"
+    );
+  }
+
+  function renderArticleFeedback(draft) {
+    return (
+      '<section class="review-feedback" aria-labelledby="review-feedback-title">' +
+      '<label id="review-feedback-title" for="review-overall-note">整篇修改建议</label>' +
+      '<textarea id="review-overall-note" class="field" rows="3" data-review-note="article" ' +
+      'placeholder="比如，调整标题，把结论提前，文末加一份上手清单。">' +
+      esc(draft.notes.get("article") || "") + "</textarea>" +
+      '<div class="row between review-feedback-actions">' +
+      '<span class="muted" id="review-feedback-count" aria-live="polite"></span>' +
+      '<button type="button" class="btn primary" id="btn-build-revision" aria-controls="review-revision-box" aria-expanded="false" disabled>生成改稿指令</button></div>' +
+      '<div id="review-revision-box" class="review-revision-box hidden">' +
+      '<label for="review-revision-prompt">本轮改稿指令</label>' +
+      '<textarea id="review-revision-prompt" class="field" rows="8" readonly></textarea>' +
+      '<div class="row review-feedback-actions"><button type="button" class="btn primary" id="btn-copy-revision">复制改稿指令</button></div>' +
+      "</div></section>"
+    );
+  }
+
+  function buildRevisionPrompt(a, version, notes) {
+    const snapshotRequest = JSON.stringify({ article_id: a.id, version: version.version });
+    const noteText = notes.map(({ target, text }) => {
+      const targetLabel = [
+        target.label,
+        target.blockNumber && "正文块 " + target.blockNumber,
+        target.blockId && "block_id=" + JSON.stringify(target.blockId),
+        target.assetId && "asset_id=" + JSON.stringify(target.assetId),
+      ].filter(Boolean).join(" · ");
+      return ["【" + targetLabel + "】", target.context, text].filter(Boolean).join("\n");
+    }).join("\n\n");
+    return [
+      `请通过 ${location.origin}/mcp 修改「${version.title}」（底稿 v${version.version}）。`,
+      `1. 调用 get_topic_snapshot(${snapshotRequest})，以 requested_draft 为底稿，参考冻结素材和原文证据。`,
+      `2. 根据本轮建议修改。本轮明确调整的写作要求以本轮为准，事实段落继续使用 citation_item_ids 标明出处。`,
+      `3. 如需查看原图，用 get_article_asset 指定 article_id 和 asset_id。需要替换时，用 upload_article_asset 上传新图，并在对应封面或正文块引用新的 asset_id。`,
+      `4. 用 submit_article_draft 回传完整稿件（article_id="${a.id}", base_version=${version.version}, as_candidate=true），供编辑预览和采纳。`,
+      "",
+      "【首轮写作要求】",
+      a.topic?.writing_requirements || "未填写",
+      "",
+      "【本轮修改建议】",
+      noteText,
+    ].join("\n");
+  }
+
+  function bindReviewFeedback(container, a, version, draft, targets) {
+    const count = container.querySelector("#review-feedback-count");
+    const build = container.querySelector("#btn-build-revision");
+    const box = container.querySelector("#review-revision-box");
+    const instruction = container.querySelector("#review-revision-prompt");
+
+    function updatePrompt() {
+      const notes = targets
+        .map((target) => ({ target, text: draft.notes.get(target.key)?.trim() }))
+        .filter((note) => note.text);
+      count.textContent = `v${version.version} · 本轮 ${notes.length} 条建议`;
+      build.disabled = notes.length === 0;
+      if (build.disabled) draft.showPrompt = false;
+      box.classList.toggle("hidden", !draft.showPrompt);
+      build.setAttribute("aria-expanded", String(draft.showPrompt));
+      instruction.value = draft.showPrompt ? buildRevisionPrompt(a, version, notes) : "";
+    }
+
+    for (const section of container.querySelectorAll("[data-review-section]")) {
+      const key = section.dataset.reviewSection;
+      section.addEventListener("toggle", () => {
+        if (section.open) draft.expanded.add(key);
+        else draft.expanded.delete(key);
+      });
+    }
+    for (const field of container.querySelectorAll("[data-review-note]")) {
+      const key = field.dataset.reviewNote;
+      const recorded = field.closest(".review-note")?.querySelector(".review-note-saved");
+      field.addEventListener("input", () => {
+        const hasText = Boolean(field.value.trim());
+        if (hasText) draft.notes.set(key, field.value);
+        else draft.notes.delete(key);
+        recorded?.classList.toggle("hidden", !hasText);
+        saveReviewDraft(draft);
+        updatePrompt();
+      });
+    }
+    build.addEventListener("click", () => {
+      draft.showPrompt = true;
+      updatePrompt();
+      instruction.focus();
+      instruction.setSelectionRange(0, 0);
+      instruction.scrollTop = 0;
+    });
+    container.querySelector("#btn-copy-revision").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(instruction.value);
+        toast("已复制改稿指令");
+      } catch {
+        instruction.focus();
+        instruction.select();
+        toast("已选中改稿指令，可手动复制");
+      }
+    });
+    updatePrompt();
+  }
+
+  async function renderWeChatPreviewPane(container, a, candidate, renderId) {
+    const cur = candidate || a.current;
     const inputIdx = new Map((a.snapshot_inputs || []).map((it, i) => [it.item_id, i + 1]));
-    const coverUrl = state.coverAssetId ? await fetchAssetBlobUrl(state.coverAssetId) : "";
+    const blocks = candidate ? (cur.blocks || []) : state.draftBlocks;
+    const coverId = candidate ? cur.cover_asset_id : state.coverAssetId;
+    const hasDraft = cur && (cur.version > 1 || blocks.length > 0 || coverId);
+    const isSaved = candidate || (
+      coverId === (cur?.cover_asset_id || null) &&
+      JSON.stringify(blocks) === JSON.stringify(cur?.blocks || [])
+    );
+    const draft = hasDraft && isSaved ? getReviewDraft(a.id, cur.version) : null;
+    const targets = [];
+    function addNote(target) {
+      if (!draft) return "";
+      targets.push(target);
+      return renderReviewNote(draft, target);
+    }
+    const coverUrl = coverId ? await fetchAssetBlobUrl(coverId) : "";
+    const coverNote = coverId
+      ? addNote({ key: "cover", label: "封面图", assetId: coverId, isImage: true })
+      : "";
 
     let bodyHtml = "";
-    if (state.draftBlocks.length === 0) {
+    if (blocks.length === 0) {
       bodyHtml =
         '<div style="padding:36px 12px;text-align:center;" class="muted">' +
         '当前稿件尚未生成正文。<br/><br/>你可以在 ChatGPT / Hermes 中通过 MCP 调用 <code>get_topic_snapshot({"article_id":"' +
         esc(a.id) +
         '"})</code> 接手写稿，或点击上方「轻编辑」手动补充。</div>';
     } else {
-      for (const b of state.draftBlocks) {
+      let paragraphNumber = 0;
+      let imageNumber = 0;
+      for (const [index, b] of blocks.entries()) {
+        const target = { key: "block:" + index, blockNumber: index + 1, blockId: b.id };
+        const textNote = () => addNote({
+          ...target,
+          label: "第 " + (++paragraphNumber) + " 段",
+          context: (b.text || (b.items || []).join("、")).slice(0, 160),
+        });
         if (b.type === "heading") {
           bodyHtml += '<h2 class="wx-h2">' + esc(b.text || "") + "</h2>";
         } else if (b.type === "paragraph") {
@@ -793,48 +1001,65 @@
             )
             .join("");
           bodyHtml +=
-            '<div class="wx-p">' +
-            '<div class="micro-bar">' +
-            '<button data-quick-edit="1">✎ 轻改</button>' +
-            '<button data-rewrite-blk="' +
-            esc(b.id) +
-            '">✨ AI 重写</button>' +
-            "</div>" +
+            '<div class="wx-p' + (draft ? " has-review-note" : "") + '">' +
+            (candidate ? "" :
+              '<div class="micro-bar"><button data-quick-edit="1">✎ 轻改</button>' +
+              '<button data-rewrite-blk="' + esc(b.id) + '">✨ AI 重写</button></div>') +
             esc(b.text || "") +
             cites +
-            "</div>";
+            "</div>" + textNote();
         } else if (b.type === "quote") {
-          bodyHtml += '<div class="quote-block">' + esc(b.text || "") + "</div>";
+          bodyHtml += '<div class="quote-block">' + esc(b.text || "") + "</div>" + textNote();
+        } else if (b.type === "list") {
+          const items = (b.items || []).map((item) => "<li>" + esc(item) + "</li>").join("");
+          bodyHtml += '<ul class="wx-p">' + items + "</ul>" + textNote();
+        } else if (b.type === "divider") {
+          bodyHtml += "<hr>";
         } else if (b.type === "image") {
           const url = b.asset_id ? await fetchAssetBlobUrl(b.asset_id) : "";
           bodyHtml +=
-            '<div style="margin:18px 0;text-align:center;">' +
+            '<figure class="review-image">' +
             (url
-              ? '<img src="' + url + '" style="max-width:100%;border-radius:8px;border:1px solid var(--line);" />'
+              ? '<img src="' + url + '" alt="' + esc(b.caption || "正文配图") + '" />'
               : '<div class="side-panel-card muted">' +
                 (b.image_status === "failed" ? "配图生成失败，请在轻编辑中单独重做或上传" : "配图待生成") +
                 "</div>") +
-            (b.caption ? '<div class="muted" style="margin-top:6px">' + esc(b.caption) + "</div>" : "") +
-            "</div>";
+            (b.caption ? '<figcaption class="muted">' + esc(b.caption) + "</figcaption>" : "") +
+            addNote({
+              ...target,
+              label: "正文配图 " + (++imageNumber),
+              assetId: b.asset_id,
+              isImage: true,
+              context: b.caption ? "图注 " + b.caption : "",
+            }) +
+            "</figure>";
         }
       }
     }
 
+    if (renderId !== articleRenderId || state.currentArticle !== a) return;
+    const requirements = a.topic?.writing_requirements;
+    if (draft) targets.push({ key: "article", label: "整篇文章" });
     container.innerHTML =
       '<div class="wx-paper">' +
-      (coverUrl ? '<img class="wx-cover" src="' + coverUrl + '" alt="封面" />' : "") +
+      (requirements ? '<details class="review-initial-requirements"><summary>首轮写作要求</summary><p>' + esc(requirements) + "</p></details>" : "") +
+      (coverUrl ? '<img class="wx-cover" src="' + coverUrl + '" alt="封面" />' : "") + coverNote +
       '<h1 class="wx-h1">' +
-      esc(cur.title || "未命名稿件") +
+      esc(cur?.title || "未命名稿件") +
       "</h1>" +
       '<div class="muted" style="margin-bottom:16px">' +
-      esc(fmtBJ(cur.created_at).slice(0, 16)) +
+      esc(fmtBJ(cur?.created_at).slice(0, 16)) +
       " · 关联 " +
       (a.snapshot_inputs || []).length +
       " 份原文依据</div>" +
-      (cur.digest ? '<div class="quote-block" style="margin-bottom:18px">' + esc(cur.digest) + "</div>" : "") +
+      (cur?.digest ? '<div class="quote-block" style="margin-bottom:18px">' + esc(cur.digest) + "</div>" : "") +
       bodyHtml +
+      (draft ? renderArticleFeedback(draft) : hasDraft && !isSaved
+        ? '<p class="muted review-feedback">保存轻编辑后，即可对新版本提修改建议。</p>'
+        : "") +
       "</div>";
 
+    if (draft) bindReviewFeedback(container, a, cur, draft, targets);
     container.querySelectorAll("[data-jump-src]").forEach((el) => {
       el.addEventListener("click", () => jumpToSource(el.getAttribute("data-jump-src")));
     });
@@ -846,7 +1071,7 @@
     });
   }
 
-  async function renderLightEditorPane(container, a) {
+  async function renderLightEditorPane(container, a, renderId) {
     const coverUrl = state.coverAssetId ? await fetchAssetBlobUrl(state.coverAssetId) : "";
     let blocksHtml = "";
     for (let i = 0; i < state.draftBlocks.length; i++) {
@@ -898,6 +1123,7 @@
       }
     }
 
+    if (renderId !== articleRenderId || state.currentArticle !== a) return;
     container.innerHTML =
       '<div class="side-panel-card">' +
       '<div class="row between" style="margin-bottom:10px"><strong>轻编辑模式</strong>' +
@@ -1169,7 +1395,7 @@
 
   async function triggerWeChatSync(conflictResolution = "abort") {
     const a = state.currentArticle;
-    if (!a) return;
+    if (!a || state.candidatePreviewVersion !== null) return;
     const syncedOp = state.publishOps.find((o) => o.draft_media_id);
     const action = syncedOp ? "draft_update" : "draft_add";
     try {
@@ -1426,8 +1652,12 @@
 
     document.getElementById("btn-close-compose").addEventListener("click", closeComposeModal);
     document.getElementById("btn-suggest-angles").addEventListener("click", loadAngleSuggestions);
-    document.getElementById("btn-submit-agent").addEventListener("click", () => submitCompose("external_agent"));
-    document.getElementById("btn-submit-wf").addEventListener("click", () => submitCompose("workflow"));
+    document.getElementById("btn-submit-agent").addEventListener("click", () => {
+      submitCompose("external_agent").catch((error) => toast("交办失败：" + error.message, true));
+    });
+    document.getElementById("btn-submit-wf").addEventListener("click", () => {
+      submitCompose("workflow").catch((error) => toast("交办失败：" + error.message, true));
+    });
     document.getElementById("btn-copy-agent-prompt").addEventListener("click", async () => {
       const txt = document.getElementById("compose-agent-prompt").textContent;
       await navigator.clipboard.writeText(txt);
@@ -1446,7 +1676,7 @@
 
     document.getElementById("mbtn-sources").addEventListener("click", () => {
       state.mobileReviewPane = state.mobileReviewPane === "sources" ? "preview" : "sources";
-      renderArticleReview();
+      updateReviewPaneVisibility();
     });
     document.getElementById("mbtn-edit").addEventListener("click", () => {
       setArticleMode(state.articleMode === "edit" ? "preview" : "edit");
@@ -1459,7 +1689,7 @@
     });
 
     window.addEventListener("resize", () => {
-      if (state.currentArticle) renderArticleReview();
+      if (state.currentArticle) updateReviewPaneVisibility();
     });
   }
 

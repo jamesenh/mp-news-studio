@@ -154,6 +154,10 @@ export function renderStudioHtml(siteDomain: string): string {
               <option value="deep_dive">深度拆解</option>
             </select>
           </div>
+          <div class="compose-writing-requirements">
+            <label for="compose-writing-requirements">写作要求 <span class="muted">选填</span></label>
+            <textarea id="compose-writing-requirements" class="field" rows="3" placeholder="例如，开头先给结论，全文约 1200 字，封面用简洁示意图。"></textarea>
+          </div>
         </div>
 
         <div class="row between">

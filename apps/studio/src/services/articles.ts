@@ -14,6 +14,13 @@ export class VersionConflictError extends Error {
 	}
 }
 
+export class ArticleVersionNotFoundError extends Error {
+	constructor(articleId: string, version: number) {
+		super(`Version v${version} not found for article '${articleId}'`);
+		this.name = "ArticleVersionNotFoundError";
+	}
+}
+
 export interface ArticleVersionRow {
 	id: string;
 	article_id: string;
@@ -49,7 +56,8 @@ export async function getTopicWithSnapshot(
 	topicId: string,
 ): Promise<{ topic: TopicBrief; inputs: SnapshotItem[] } | null> {
 	const topic = await db
-		.prepare(`SELECT id, title, angle, audience, article_type, image_requirements FROM topics WHERE id = ?`)
+		.prepare(`SELECT id, title, angle, audience, article_type, image_requirements, writing_requirements
+		          FROM topics WHERE id = ?`)
 		.bind(topicId)
 		.first<TopicBrief>();
 	if (!topic) return null;
@@ -132,6 +140,7 @@ export async function createTopicArticleAndJob(
 		audience?: string;
 		article_type?: string;
 		image_requirements?: string;
+		writing_requirements?: string;
 		execution_mode?: "workflow" | "external_agent";
 	},
 ) {
@@ -148,9 +157,9 @@ export async function createTopicArticleAndJob(
 
 	await env.DB.prepare(
 		`INSERT INTO topics (
-			id, circle_id, title, angle, audience, article_type, image_requirements,
+			id, circle_id, title, angle, audience, article_type, image_requirements, writing_requirements,
 			status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, 'frozen', ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'frozen', ?, ?)`,
 	)
 		.bind(
 			topicId,
@@ -160,6 +169,7 @@ export async function createTopicArticleAndJob(
 			(input.audience ?? "").trim(),
 			input.article_type ?? "analysis",
 			(input.image_requirements ?? "").trim(),
+			(input.writing_requirements ?? "").trim(),
 			now,
 			now,
 		)
@@ -237,7 +247,7 @@ export async function createTopicArticleAndJob(
 	};
 }
 
-export async function getArticleDetail(db: D1Database, articleId: string) {
+export async function getArticleDetail(db: D1Database, articleId: string, requestedVersion?: number) {
 	const art = await db
 		.prepare(`SELECT * FROM articles WHERE id = ?`)
 		.bind(articleId)
@@ -249,6 +259,12 @@ export async function getArticleDetail(db: D1Database, articleId: string) {
 		.bind(articleId)
 		.all<ArticleVersionRow>();
 	const versions = versionsRes.results ?? [];
+	const requestedRow = requestedVersion === undefined
+		? undefined
+		: versions.find((version) => version.version === requestedVersion);
+	if (requestedVersion !== undefined && !requestedRow) {
+		throw new ArticleVersionNotFoundError(articleId, requestedVersion);
+	}
 
 	const currentRow =
 		versions.find((v) => v.version === art.current_version) ?? versions[0] ?? null;
@@ -272,6 +288,7 @@ export async function getArticleDetail(db: D1Database, articleId: string) {
 		created_at: art.created_at,
 		updated_at: art.updated_at,
 		current: currentRow ? formatVersion(currentRow) : null,
+		...(requestedRow ? { requested_draft: formatVersion(requestedRow) } : {}),
 		candidates,
 		versions: versions.map((v) => ({
 			version: v.version,
@@ -329,8 +346,7 @@ export async function listArticles(db: D1Database, limit: number = 30) {
  * 保存新版本：
  * - mode = 'editor'：严格校验 base_version === current_version；不一致时抛 VersionConflictError (409)，
  *   除非 editor 明确传 force_keep_mine = true 强行基于最新版本号另存。
- * - mode = 'background'（Workflow 或外部 Agent）：若期间发生人工编辑（current_version !== base_version），
- *   自动保存为 is_candidate = 1 的候选版本，绝不覆盖编辑修改！
+ * - mode = 'background'（Workflow 或外部 Agent）：起始版本已变化或明确要求 as_candidate 时，保存为候选版本。
  */
 export async function saveArticleVersion(
 	db: D1Database,
@@ -345,107 +361,102 @@ export async function saveArticleVersion(
 		created_by: string;
 		mode: "editor" | "background";
 		force_keep_mine?: boolean;
+		as_candidate?: boolean;
 	},
 ) {
-	const art = await db
-		.prepare(`SELECT id, current_version FROM articles WHERE id = ?`)
-		.bind(articleId)
-		.first<{ id: string; current_version: number }>();
-	if (!art) {
-		throw new Error(`Article '${articleId}' not found`);
-	}
-
-	const maxRow = await db
-		.prepare(`SELECT MAX(version) AS max_ver FROM article_versions WHERE article_id = ?`)
-		.bind(articleId)
-		.first<{ max_ver: number | null }>();
-	const nextVersion = (maxRow?.max_ver ?? art.current_version) + 1;
 	const now = nowUtcIso();
+	const versionId = makeId("aver");
+	const isBackground = input.mode === "background";
+	const asCandidate = isBackground && input.as_candidate === true;
 
-	const hasDiverged = input.base_version !== art.current_version;
+	// 在同一批事务中检查起始版本、分配版本号并更新当前指针。
+	const [insert, update] = await db.batch<Record<string, number>>([
+		db.prepare(`INSERT INTO article_versions (
+				id, article_id, version, base_version, is_candidate, title, digest,
+				cover_asset_id, blocks_json, public_sources_json, created_by, created_at
+			)
+			SELECT ?, a.id,
+			       COALESCE((SELECT MAX(v.version) FROM article_versions v WHERE v.article_id = a.id), a.current_version) + 1,
+			       ?, CASE WHEN ? OR (? AND a.current_version <> ?) THEN 1 ELSE 0 END,
+			       ?, ?, CASE WHEN ? THEN ? ELSE inherited.cover_asset_id END,
+			       ?, COALESCE(?, inherited.public_sources_json, '[]'), ?, ?
+			FROM articles a
+			LEFT JOIN article_versions inherited ON inherited.article_id = a.id
+			  AND inherited.version = CASE WHEN ? THEN ? ELSE a.current_version END
+			WHERE a.id = ? AND (? OR a.current_version = ?) AND (NOT ? OR inherited.id IS NOT NULL)
+			RETURNING version, is_candidate`)
+			.bind(
+				versionId,
+				input.base_version,
+				Number(asCandidate),
+				Number(isBackground),
+				input.base_version,
+				input.title.slice(0, 64),
+				input.digest.slice(0, 120),
+				Number(input.cover_asset_id !== undefined),
+				input.cover_asset_id ?? null,
+				JSON.stringify(input.blocks),
+				input.public_sources === undefined ? null : JSON.stringify(input.public_sources),
+				input.created_by,
+				now,
+				Number(asCandidate),
+				input.base_version,
+				articleId,
+				Number(isBackground || Boolean(input.force_keep_mine)),
+				input.base_version,
+				Number(asCandidate),
+			),
+		db.prepare(`UPDATE articles
+			SET current_version = CASE WHEN v.is_candidate = 0 THEN v.version ELSE articles.current_version END,
+			    status = CASE WHEN v.is_candidate = 0 THEN 'draft' ELSE articles.status END,
+			    updated_at = ?
+			FROM article_versions v
+			WHERE articles.id = ? AND v.article_id = articles.id AND v.id = ?
+			RETURNING current_version`)
+			.bind(now, articleId, versionId),
+	]);
 
-	if (input.mode === "editor" && hasDiverged && !input.force_keep_mine) {
+	const saved = insert.results[0];
+	if (!saved) {
+		const art = await db.prepare(`SELECT current_version FROM articles WHERE id = ?`)
+			.bind(articleId)
+			.first<{ current_version: number }>();
+		if (!art) throw new Error(`Article '${articleId}' not found`);
+		if (asCandidate) throw new ArticleVersionNotFoundError(articleId, input.base_version);
 		throw new VersionConflictError(
 			`版本冲突：你基于 v${input.base_version} 修改，但服务端最新已是 v${art.current_version}。请刷新对比或选择保留你的修改。`,
 			art.current_version,
 		);
 	}
 
-	const isCandidate = input.mode === "background" && hasDiverged ? 1 : 0;
-
-	// 若未传 public_sources 或 cover_asset_id，从当前版本继承
-	const curVer = await db
-		.prepare(`SELECT cover_asset_id, public_sources_json FROM article_versions WHERE article_id = ? AND version = ?`)
-		.bind(articleId, art.current_version)
-		.first<{ cover_asset_id: string | null; public_sources_json: string }>();
-
-	const coverId =
-		input.cover_asset_id !== undefined ? input.cover_asset_id : (curVer?.cover_asset_id ?? null);
-	const sourcesJson =
-		input.public_sources !== undefined
-			? JSON.stringify(input.public_sources)
-			: (curVer?.public_sources_json ?? "[]");
-
-	await db
-		.prepare(
-			`INSERT INTO article_versions (
-				id, article_id, version, base_version, is_candidate, title, digest,
-				cover_asset_id, blocks_json, public_sources_json, created_by, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		)
-		.bind(
-			makeId("aver"),
-			articleId,
-			nextVersion,
-			input.base_version,
-			isCandidate,
-			input.title.slice(0, 64),
-			input.digest.slice(0, 120),
-			coverId,
-			JSON.stringify(input.blocks),
-			sourcesJson,
-			input.created_by,
-			now,
-		)
-		.run();
-
-	if (isCandidate === 0) {
-		await db
-			.prepare(`UPDATE articles SET current_version = ?, status = 'draft', updated_at = ? WHERE id = ?`)
-			.bind(nextVersion, now, articleId)
-			.run();
-	} else {
-		await db
-			.prepare(`UPDATE articles SET updated_at = ? WHERE id = ?`)
-			.bind(now, articleId)
-			.run();
-	}
-
 	return {
 		article_id: articleId,
-		version: nextVersion,
-		current_version: isCandidate === 0 ? nextVersion : art.current_version,
-		is_candidate: Boolean(isCandidate),
+		version: saved.version,
+		current_version: update.results[0].current_version,
+		is_candidate: Boolean(saved.is_candidate),
 	};
 }
 
-export async function adoptCandidateVersion(db: D1Database, articleId: string, version: number) {
-	const ver = await db
-		.prepare(`SELECT version FROM article_versions WHERE article_id = ? AND version = ?`)
-		.bind(articleId, version)
-		.first<{ version: number }>();
-	if (!ver) {
-		throw new Error(`Version v${version} not found for article '${articleId}'`);
+export async function adoptCandidateVersion(db: D1Database, articleId: string, version: number, baseVersion?: number) {
+	const [update] = await db.batch([
+		db.prepare(`UPDATE articles SET current_version = ?, status = 'draft', updated_at = ?
+			WHERE id = ? AND current_version = COALESCE(?, current_version)
+			  AND EXISTS (SELECT 1 FROM article_versions WHERE article_id = ? AND version = ?)`)
+			.bind(version, nowUtcIso(), articleId, baseVersion ?? null, articleId, version),
+		db.prepare(`UPDATE article_versions SET is_candidate = 0
+			WHERE article_id = ? AND version = ?
+			  AND EXISTS (SELECT 1 FROM articles WHERE id = ? AND current_version = ?)`)
+			.bind(articleId, version, articleId, version),
+	]);
+	if (!update.meta.changes) {
+		const art = await db.prepare(`SELECT current_version FROM articles WHERE id = ?`)
+			.bind(articleId)
+			.first<{ current_version: number }>();
+		if (art && baseVersion !== undefined && art.current_version !== baseVersion) {
+			throw new VersionConflictError(`当前稿件已更新到 v${art.current_version}，请重新打开后采纳候选稿。`, art.current_version);
+		}
+		throw new ArticleVersionNotFoundError(articleId, version);
 	}
-	const now = nowUtcIso();
-	await db
-		.prepare(`UPDATE article_versions SET is_candidate = 0 WHERE article_id = ? AND version = ?`)
-		.bind(articleId, version)
-		.run();
-	await db
-		.prepare(`UPDATE articles SET current_version = ?, status = 'draft', updated_at = ? WHERE id = ?`)
-		.bind(version, now, articleId)
-		.run();
 	return { article_id: articleId, current_version: version };
 }
 

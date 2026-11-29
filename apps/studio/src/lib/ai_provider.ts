@@ -47,6 +47,7 @@ export interface TopicBrief {
 	audience: string;
 	article_type: string;
 	image_requirements: string;
+	writing_requirements: string;
 }
 
 function hasTextProvider(env: Env): boolean {
@@ -179,6 +180,7 @@ export async function generateStructuredDraft(
 
 			const systemPrompt = [
 				"你是一名严谨的中文科技公众号编辑。请仅基于提供的素材快照撰写结构化公众号稿件。",
+				"结合写作要求安排篇幅、结构、语言和配图，并遵守事实与引用要求。",
 				"严格要求：",
 				"1. 禁止编造素材里没有的日期、价格、跑分或引语；如素材之间存在矛盾或依据不足，在该段落的 needs_verification 字段明确标出待核实点。",
 				"2. 每个包含事实陈述的 paragraph / quote 块必须填写 citation_item_ids（引用素材的 item_id 数组）。",
@@ -204,6 +206,7 @@ export async function generateStructuredDraft(
 								angle: topic.angle || topic.title,
 								audience: topic.audience || "AI 行业与工程实践读者",
 								article_type: topic.article_type,
+								writing_requirements: topic.writing_requirements,
 								image_requirements: topic.image_requirements || "简洁手绘信息图风格",
 								materials: materialBrief,
 							}),

@@ -56,11 +56,19 @@ Studio 按圈子、运行 ID 和采集方式去重观测，从最近 30 天的�
 ## 按需写稿与配图
 
 1. 调用 `list_writing_jobs({"status":"awaiting_agent"})` 查看待写任务，或通过 `get_topic_snapshot({"article_id":"..."})` 读取指定稿件。
-2. 按冻结选题写稿。以冻结材料中的原文链接、日期、摘要和摘录为事实依据，为事实段落附上 `citation_item_ids`，把待核实或矛盾的说法放进 `needs_verification`。
+2. 按冻结选题和 `topic.writing_requirements` 写稿。以冻结材料中的原文链接、日期、摘要和摘录为事实依据，为事实段落附上 `citation_item_ids`，把待核实或矛盾的说法放进 `needs_verification`。
 3. 按需调用 `upload_article_asset` 上传 PNG/JPEG，使用返回的 `asset_id`。
 4. 调用 `submit_article_draft` 提交 `article_id`、`base_version`、`title`、`digest`、`blocks`，有封面时附 `cover_asset_id`，有写稿任务时附 `job_id`。遇到并发编辑，站点会保存候选版本供编辑选择。
 
 HTTP 对应接口为 `GET /api/agent/writing/jobs`、`GET /api/agent/articles/{id}/snapshot`、`POST /api/agent/articles/{id}/assets`、`POST /api/agent/articles/{id}/draft`。
+
+## 按审稿建议改稿
+
+1. 根据 Studio 生成的改稿指令，调用 `get_topic_snapshot({"article_id":"...","version":2})` 读取 `requested_draft`。以该版本为底稿，并按本轮明确调整的要求执行。
+2. 用正文块的 `block_id` 和块序号定位段落或图片。需要查看原图时调用 `get_article_asset({"article_id":"...","asset_id":"..."})`。需要换图时上传新图，并更新对应的素材 ID。
+3. 用 `submit_article_draft` 回传完整稿件，传入指令指定的 `base_version` 和 `as_candidate: true`，供编辑预览和采纳。
+
+HTTP 读取指定版本使用 `GET /api/agent/articles/{id}/snapshot?version=2`，查看原图使用 `GET /api/agent/articles/{id}/assets/{asset_id}`。
 
 ## 可选的微信草稿同步服务
 

@@ -9,6 +9,7 @@ import {
 } from "./mcp.ts";
 import {
 	adoptCandidateVersion,
+	ArticleVersionNotFoundError,
 	createTopicArticleAndJob,
 	freezeItemsIntoTopic,
 	getArticleDetail,
@@ -197,7 +198,12 @@ export default {
 
 				const snapMatch = path.match(/^\/api\/agent\/articles\/([^/]+)\/snapshot$/);
 				if (snapMatch && method === "GET") {
-					const detail = await getArticleDetail(env.DB, decodeURIComponent(snapMatch[1]));
+					const versionParam = url.searchParams.get("version");
+					const version = versionParam === null ? undefined : Number(versionParam);
+					if (version !== undefined && (!Number.isSafeInteger(version) || version < 1)) {
+						return errorResponse(400, "INVALID_PAYLOAD", "version must be a positive integer");
+					}
+					const detail = await getArticleDetail(env.DB, decodeURIComponent(snapMatch[1]), version);
 					if (!detail) return errorResponse(404, "NOT_FOUND", "Article not found");
 					return jsonResponse(detail);
 				}
@@ -213,14 +219,21 @@ export default {
 						blocks?: Array<Partial<ArticleBlock>>;
 						public_sources?: PublicSource[];
 						job_id?: string;
+						as_candidate?: boolean;
 					}>(request);
 					if (!body?.title || !Array.isArray(body.blocks)) {
 						return errorResponse(400, "INVALID_PAYLOAD", "title and blocks[] are required");
 					}
+					const asCandidate = body.as_candidate === true;
+					const baseVersion = Number(body.base_version ?? (asCandidate ? NaN : 1));
+					if (asCandidate && (!Number.isSafeInteger(baseVersion) || baseVersion < 1)) {
+						return errorResponse(400, "INVALID_PAYLOAD", "A positive base_version is required for a candidate revision");
+					}
 					return jsonResponse(
 						await submitExternalAgentDraft(env, auth.identity ?? "agent", {
 							article_id: articleId,
-							base_version: Number(body.base_version ?? 1),
+							base_version: baseVersion,
+							as_candidate: asCandidate,
 							title: body.title,
 							digest: body.digest,
 							cover_asset_id: body.cover_asset_id,
@@ -251,6 +264,16 @@ export default {
 						prompt: body.prompt ?? null,
 					});
 					return jsonResponse(stored, 201);
+				}
+
+				const agentReadAssetMatch = path.match(/^\/api\/agent\/articles\/([^/]+)\/assets\/([^/]+)$/);
+				if (agentReadAssetMatch && method === "GET") {
+					const [, articleId, assetId] = agentReadAssetMatch;
+					const asset = await readAssetResponse(env, decodeURIComponent(assetId), decodeURIComponent(articleId));
+					if (!asset) return errorResponse(404, "NOT_FOUND", "Asset not found");
+					asset.headers.set("X-Content-Type-Options", "nosniff");
+					asset.headers.set("Content-Disposition", "attachment");
+					return asset;
 				}
 
 				return errorResponse(404, "NOT_FOUND", `Unknown agent endpoint: ${method} ${path}`);
@@ -402,10 +425,14 @@ export default {
 						audience?: string;
 						article_type?: string;
 						image_requirements?: string;
+						writing_requirements?: string;
 						execution_mode?: "workflow" | "external_agent";
 					}>(request);
 					if (!body?.item_ids?.length || !body?.angle?.trim()) {
 						return errorResponse(400, "INVALID_PAYLOAD", "item_ids[] and angle are required");
+					}
+					if (body.writing_requirements !== undefined && typeof body.writing_requirements !== "string") {
+						return errorResponse(400, "INVALID_PAYLOAD", "writing_requirements must be a string");
 					}
 					const created = await createTopicArticleAndJob(env, {
 						circle_id: body.circle_id,
@@ -415,6 +442,7 @@ export default {
 						audience: body.audience,
 						article_type: body.article_type,
 						image_requirements: body.image_requirements,
+						writing_requirements: body.writing_requirements,
 						execution_mode: body.execution_mode,
 					});
 					// 按方案要求返回 202 Accepted 与任务 ID，编辑可立即离开页面
@@ -480,11 +508,14 @@ export default {
 
 				const adoptMatch = path.match(/^\/api\/editor\/articles\/([^/]+)\/adopt-version$/);
 				if (adoptMatch && method === "POST") {
-					const body = await parseJsonBody<{ version?: number }>(request);
+					const body = await parseJsonBody<{ version?: number; base_version?: number }>(request);
 					if (typeof body?.version !== "number") {
 						return errorResponse(400, "INVALID_PAYLOAD", "version is required");
 					}
-					return jsonResponse(await adoptCandidateVersion(env.DB, decodeURIComponent(adoptMatch[1]), body.version));
+					if (body.base_version !== undefined && (!Number.isSafeInteger(body.base_version) || body.base_version < 1)) {
+						return errorResponse(400, "INVALID_PAYLOAD", "base_version must be a positive integer");
+					}
+					return jsonResponse(await adoptCandidateVersion(env.DB, decodeURIComponent(adoptMatch[1]), body.version, body.base_version));
 				}
 
 				const rewriteMatch = path.match(/^\/api\/editor\/articles\/([^/]+)\/rewrite-block$/);
@@ -702,6 +733,9 @@ export default {
 
 			return errorResponse(404, "NOT_FOUND", `Route not found: ${method} ${path}`);
 		} catch (err) {
+			if (err instanceof ArticleVersionNotFoundError) {
+				return errorResponse(404, "VERSION_NOT_FOUND", err.message);
+			}
 			if (err instanceof VersionConflictError) {
 				return errorResponse(409, "VERSION_CONFLICT", err.message, {
 					current_version: err.currentVersion,
