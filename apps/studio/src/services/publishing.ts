@@ -94,7 +94,8 @@ export async function createPublishOperation(
 		.first<WeChatOperationRow>();
 
 	if (existing) {
-		if (["queued", "running", "succeeded", "processing", "needs_reconciliation"].includes(existing.status)) {
+		if (parseJsonSafe<Record<string, unknown>>(existing.result_json, {}).handoff === true ||
+			["queued", "running", "succeeded", "processing", "needs_reconciliation"].includes(existing.status)) {
 			return { ...formatOp(existing), idempotent_replay: true };
 		}
 		// 若之前是 failed 或 conflict，重新入队允许恢复
@@ -104,7 +105,10 @@ export async function createPublishOperation(
 				`UPDATE wechat_operations
 				 SET status = 'queued', error_code = NULL, error_message = NULL,
 				     result_json = ?, updated_at = ?
-				 WHERE id = ?`,
+				 WHERE id = ? AND status IN ('failed', 'conflict')
+				 AND NOT EXISTS (SELECT 1 FROM wechat_operations h WHERE h.account_key = wechat_operations.account_key
+				   AND h.article_id = wechat_operations.article_id AND h.status IN ('running', 'needs_reconciliation')
+				   AND json_extract(h.result_json, '$.handoff') = 1)`,
 			)
 			.bind(
 				JSON.stringify({
@@ -124,12 +128,15 @@ export async function createPublishOperation(
 
 	const opId = makeId("wxop");
 	const now = nowUtcIso();
-	await db
+	const inserted = await db
 		.prepare(
 			`INSERT INTO wechat_operations (
 				id, account_key, article_id, article_version, action, idempotency_key,
 				status, draft_media_id, result_json, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
+			) SELECT ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ? WHERE NOT EXISTS (
+				SELECT 1 FROM wechat_operations h WHERE h.account_key = ? AND h.article_id = ?
+				AND h.status IN ('running', 'needs_reconciliation') AND json_extract(h.result_json, '$.handoff') = 1
+			) ON CONFLICT(idempotency_key) DO NOTHING`,
 		)
 		.bind(
 			opId,
@@ -145,14 +152,17 @@ export async function createPublishOperation(
 			}),
 			now,
 			now,
+			accountKey,
+			input.article_id,
 		)
 		.run();
 
 	const created = await db
-		.prepare(`SELECT * FROM wechat_operations WHERE id = ?`)
-		.bind(opId)
+		.prepare(`SELECT * FROM wechat_operations WHERE idempotency_key = ?`)
+		.bind(idemKey)
 		.first<WeChatOperationRow>();
-	return { ...formatOp(created!), idempotent_replay: false };
+	if (!created) throw new Error("这篇稿件正在同步或等待人工核对。");
+	return { ...formatOp(created), idempotent_replay: (inserted.meta?.changes ?? 0) === 0 };
 }
 
 export async function listArticlePublishOperations(db: D1Database, articleId: string) {
@@ -207,6 +217,11 @@ export async function claimNextPublishOperation(db: D1Database, publisherId: str
 		return null;
 	}
 
+	return buildPublishTask(db, candidate);
+}
+
+export async function buildPublishTask(db: D1Database, candidate: WeChatOperationRow) {
+	const prevResult = parseJsonSafe<Record<string, unknown>>(candidate.result_json, {});
 	const ver = await db
 		.prepare(`SELECT * FROM article_versions WHERE article_id = ? AND version = ?`)
 		.bind(candidate.article_id, candidate.article_version)
@@ -311,9 +326,13 @@ export async function reportPublishOperationResult(
 		.bind(operationId)
 		.first<WeChatOperationRow>();
 	if (!existing) return null;
+	const previous = parseJsonSafe<Record<string, unknown>>(existing.result_json, {});
+	const handoff = previous.handoff === true;
+	if (handoff && existing.status !== "running") return formatOp(existing);
+	const result = handoff ? { ...report.result, handoff: true } : report.result;
 
 	const now = nowUtcIso();
-	await db
+	const written = await db
 		.prepare(
 			`UPDATE wechat_operations
 			 SET status = ?,
@@ -324,7 +343,7 @@ export async function reportPublishOperationResult(
 			     error_message = ?,
 			     result_json = COALESCE(?, result_json),
 			     updated_at = ?
-			 WHERE id = ?`,
+			 WHERE id = ? AND (? = 0 OR status = 'running')`,
 		)
 		.bind(
 			report.status,
@@ -333,16 +352,17 @@ export async function reportPublishOperationResult(
 			report.article_url ?? null,
 			report.error_code ?? null,
 			report.error_message ?? null,
-			report.result ? JSON.stringify(report.result) : null,
+			result ? JSON.stringify(result) : null,
 			now,
 			operationId,
+			handoff ? 1 : 0,
 		)
 		.run();
 
-	if (report.status === "succeeded") {
+	if (report.status === "succeeded" && (written.meta?.changes ?? 0) > 0) {
 		await db
-			.prepare(`UPDATE articles SET status = 'synced_draft', updated_at = ? WHERE id = ?`)
-			.bind(now, existing.article_id)
+			.prepare(`UPDATE articles SET status = 'synced_draft', updated_at = ? WHERE id = ? AND current_version = ?`)
+			.bind(now, existing.article_id, existing.article_version)
 			.run();
 	}
 

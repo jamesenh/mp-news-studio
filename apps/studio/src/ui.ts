@@ -128,6 +128,20 @@ export function renderStudioHtml(siteDomain: string): string {
     </div>
   </div>
 
+  <dialog id="wechat-handoff" class="modal-card handoff-dialog" aria-labelledby="wechat-handoff-title">
+    <div class="row between">
+      <strong id="wechat-handoff-title">微信草稿任务提示词</strong>
+      <form method="dialog"><button class="btn sm">关闭</button></form>
+    </div>
+    <p class="muted">复制后自行交给有权限的 Agent。打开、复制或关闭不提交任务，也不调用微信。</p>
+    <label for="wechat-handoff-text">任务提示词（也可手动选择复制）</label>
+    <textarea id="wechat-handoff-text" class="field" rows="10" readonly></textarea>
+    <div class="row between">
+      <span id="wechat-handoff-status" class="muted" role="status"></span>
+      <button id="btn-copy-wechat-handoff" class="btn primary" type="button" disabled>一键复制</button>
+    </div>
+  </dialog>
+
   <!-- 冻结选题弹窗 -->
   <div id="compose-modal" class="overlay hidden">
     <div class="modal-card">

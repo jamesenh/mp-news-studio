@@ -97,9 +97,11 @@ cp .env.example .env
 # 1) 探测出口 IP 与公众号接口权限
 python3 -m app.cli probe
 
-# 2) 启动云端队列监听，自动将网页提交的草稿同步至微信草稿箱
-python3 -m app.cli worker --studio-url https://<你的域名> --token <你的 PUBLISHER_API_TOKEN>
+# 2) 验证单稿交接命令。执行时只使用 Studio 预览弹窗中的具体指令。
+python3 -m app.cli draft-handoff --help
 ```
+
+Studio 预览的微信草稿按钮只生成可复制的任务提示词。配置授权主机与单次执行方式见[微信发布服务指南](services/wechat-publisher/README.md)。
 
 ---
 

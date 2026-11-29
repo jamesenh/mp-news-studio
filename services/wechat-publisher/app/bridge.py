@@ -15,6 +15,7 @@ import json
 import socket
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import requests
 from PIL import Image, ImageDraw
@@ -48,18 +49,23 @@ def _rasterize_fallback_image(title: str, purpose: str) -> tuple[bytes, str, str
 
 
 class CloudPublishBridge:
-    def __init__(self, studio_url: str, publisher_token: str, publisher_id: Optional[str] = None):
+    def __init__(self, studio_url: str, publisher_token: str, publisher_id: Optional[str] = None, *, require_existing_store: bool = False):
         self.studio_url = studio_url.rstrip("/")
         self.publisher_token = publisher_token
         self.publisher_id = publisher_id or f"publisher-{socket.gethostname()}"
         self.settings = get_settings()
+        if require_existing_store and not (self.settings.data_dir / "wechat_publisher.db").is_file():
+            raise FileNotFoundError("Existing publisher database is required")
         self.service = WeChatPublishService(settings=self.settings)
         self.http = requests.Session()
         self.http.headers.update({"Authorization": f"Bearer {publisher_token}"})
 
     def _download_asset(self, asset_id: str, purpose: str, title_hint: str) -> AssetInput:
-        resp = self.http.get(f"{self.studio_url}/api/publisher/assets/{asset_id}", timeout=30)
-        resp.raise_for_status()
+        if not asset_id or not all(c.isascii() and (c.isalnum() or c in "_-") for c in asset_id):
+            raise ValueError("Invalid asset ID")
+        resp = self.http.get(f"{self.studio_url}/api/publisher/assets/{asset_id}", timeout=30, allow_redirects=False)
+        if resp.status_code != 200:
+            raise ValueError("Asset download failed")
         mime = (resp.headers.get("Content-Type") or "image/png").split(";")[0].strip().lower()
         raw = resp.content
 
@@ -80,12 +86,39 @@ class CloudPublishBridge:
             return None
         claim_resp.raise_for_status()
         task = claim_resp.json()
+        return self._execute(task)
 
+    def run_handoff(self, ticket: str) -> Dict[str, Any]:
+        url = urlsplit(self.studio_url)
+        if url.scheme != "https" or not url.hostname or url.username or url.password or url.path or url.query or url.fragment:
+            return {"status": "blocked", "error_code": "INVALID_APPROVED_STUDIO_URL"}
+        response = self.http.post(f"{self.studio_url}/api/publisher/draft-handoffs/claim",
+                                  json={"ticket": ticket}, timeout=20, allow_redirects=False)
+        if response.status_code != 200:
+            return {"status": "blocked", "error_code": {
+                400: "INVALID_OR_EXPIRED_HANDOFF", 401: "PUBLISHER_UNAUTHORIZED", 403: "PUBLISHER_UNAUTHORIZED",
+                404: "HANDOFF_API_UNAVAILABLE", 409: "VERSION_CHANGED_OR_DRAFT_BUSY",
+            }.get(response.status_code, "CLAIM_UNCONFIRMED")}
+        claimed = response.json()
+        if claimed.get("operation"):
+            previous = claimed["operation"]
+            return {**previous, "readback_verified": bool(previous.get("readback_verified")), "idempotent_replay": True}
+        reported = self._execute(claimed["task"], handoff=True)["reported"]
+        return {"operation_id": reported["id"], **{key: reported.get(key) for key in (
+            "article_version", "action", "status", "draft_media_id", "error_code",
+        )}, "readback_verified": (reported.get("result") or {}).get("readback_verified", False)}
+
+    def _execute(self, task: Dict[str, Any], *, handoff: bool = False) -> Dict[str, Any]:
         op_id = task["operation_id"]
         art = task["article"]
         title = art.get("title") or "未命名稿件"
 
+        started_service = False
         try:
+            if handoff and (task["action"] not in {"draft_add", "draft_update"}
+                            or task.get("conflict_resolution") != "abort"
+                            or bool(task.get("draft_media_id")) != (task["action"] == "draft_update")):
+                raise ValueError("Invalid draft handoff action")
             cover_asset_id = art.get("cover_asset_id")
             if cover_asset_id:
                 cover = self._download_asset(cover_asset_id, "cover", title)
@@ -115,8 +148,10 @@ class CloudPublishBridge:
                 idempotency_key=task.get("idempotency_key"),
                 draft_media_id=task.get("draft_media_id"),
                 conflict_resolution=task.get("conflict_resolution") or "abort",
+                check_current=(lambda: self._handoff_current(op_id)) if handoff else None,
             )
 
+            started_service = True
             if task["action"] == "draft_update":
                 local_res = self.service.update_draft(req)
             else:
@@ -131,8 +166,25 @@ class CloudPublishBridge:
                 "error_message": local_res.get("error_message"),
                 "result": local_res.get("result"),
             }
+            if handoff:
+                status = local_res["status"]
+                if status not in {"succeeded", "failed", "conflict", "needs_reconciliation"} or (
+                    status == "succeeded" and not (local_res.get("result") or {}).get("readback_verified")
+                ):
+                    status = "needs_reconciliation"
+                code = local_res.get("error_code")
+                report_payload = {
+                    "status": status,
+                    "draft_media_id": local_res.get("draft_media_id"),
+                    "error_code": code if isinstance(code, str) and code.isascii() and code.replace("_", "").isalnum() and len(code) <= 64 else None,
+                    "result": {
+                        "readback_verified": status == "succeeded",
+                        "ui_status": {"succeeded": "微信草稿已回读确认", "failed": "草稿同步失败", "conflict": "草稿冲突，未更新", "needs_reconciliation": "结果待人工核对"}[status],
+                    },
+                }
         except Exception as exc:
-            report_payload = {
+            report_payload = {"status": "needs_reconciliation" if started_service else "failed",
+                              "error_code": "BRIDGE_ERROR"} if handoff else {
                 "status": "failed",
                 "error_code": "BRIDGE_ERROR",
                 "error_message": str(exc),
@@ -143,13 +195,23 @@ class CloudPublishBridge:
             f"{self.studio_url}/api/publisher/operations/{op_id}/report",
             json=report_payload,
             timeout=20,
+            allow_redirects=False,
         )
-        rep_resp.raise_for_status()
+        if rep_resp.status_code != 200:
+            raise RuntimeError("Studio report not confirmed")
         return {
             "operation_id": op_id,
             "action": task["action"],
             "reported": rep_resp.json(),
         }
+
+    def _handoff_current(self, operation_id: str) -> bool:
+        try:
+            res = self.http.get(f"{self.studio_url}/api/publisher/draft-handoffs/{operation_id}/current",
+                                timeout=10, allow_redirects=False)
+            return res.status_code == 204
+        except requests.RequestException:
+            return False
 
     def run_loop(self, interval_sec: int = 5) -> None:
         while True:

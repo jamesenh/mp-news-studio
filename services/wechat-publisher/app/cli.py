@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
 
 import uvicorn
@@ -38,7 +40,29 @@ def main() -> int:
     p_worker.add_argument("--once", action="store_true", help="仅拉取执行一次即退出")
     p_worker.add_argument("--interval", type=int, default=5, help="常驻轮询间隔（秒）")
 
+    p_handoff = sub.add_parser("draft-handoff", help="执行一个 Studio 微信草稿交接，不处理队列")
+    p_handoff.add_argument("--ticket", required=True, help="Studio 提供的单稿交接票据")
+
     args = parser.parse_args()
+    if args.command == "draft-handoff":
+        from .bridge import CloudPublishBridge
+
+        site = os.getenv("MP_STUDIO_URL", "").strip()
+        token = os.getenv("PUBLISHER_API_TOKEN", "").strip()
+        if not site or not token:
+            result = {"status": "blocked", "error_code": "PUBLISHER_HOST_NOT_CONFIGURED"}
+        elif len(args.ticket) > 4096 or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}", args.ticket):
+            result = {"status": "blocked", "error_code": "INVALID_HANDOFF_FORMAT"}
+        else:
+            try:
+                result = CloudPublishBridge(studio_url=site, publisher_token=token, require_existing_store=True).run_handoff(args.ticket)
+            except FileNotFoundError:
+                result = {"status": "blocked", "error_code": "EXISTING_PUBLISHER_STORE_REQUIRED"}
+            except Exception:
+                result = {"status": "unconfirmed", "error_code": "STUDIO_RESULT_UNCONFIRMED_DO_NOT_RETRY"}
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("status") == "succeeded" else 1
+
     settings = get_settings()
 
     if args.command == "worker":

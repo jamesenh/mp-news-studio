@@ -18,7 +18,7 @@ import os
 import socket
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .config import AccountConfig, ServiceSettings, get_account, get_settings
 from .renderer import (
@@ -76,6 +76,8 @@ class DraftSyncRequest:
     # 仅 draft_update 使用
     draft_media_id: Optional[str] = None
     conflict_resolution: str = "abort"  # abort | overwrite_remote
+    # Used only by the Studio handoff CLI, immediately before a draft write.
+    check_current: Optional[Callable[[], bool]] = None
 
 
 @dataclass
@@ -324,6 +326,36 @@ class WeChatPublishService:
 
     # ---- 存入微信草稿箱 ----
 
+    @staticmethod
+    def _handoff_hash(item: Dict[str, Any]) -> str:
+        # Compare editable fields, not platform-generated URLs or update timestamps.
+        content = normalize_for_diff_hash(item.get("title") or "", item.get("digest") or "", item.get("content") or "")
+        fields = {k: str(item.get(k) or "") for k in (
+            "author", "thumb_media_id", "show_cover_pic", "content_source_url", "need_open_comment", "only_fans_can_comment",
+        )}
+        return "handoff:" + _hash_payload({**fields, "content": content})
+
+    def _handoff_snapshot(self, account: AccountConfig, media_id: str) -> tuple[Dict[str, Any], str]:
+        items = self.client.get_draft(account, media_id).get("news_item") or []
+        if len(items) != 1 or not items[0].get("title") or not items[0].get("content"):
+            raise ValueError("未回读到单篇微信草稿")
+        return items[0], self._handoff_hash(items[0])
+
+    def _handoff_stop(self, op: Dict[str, Any], status: str, code: str, message: str, media_id: Optional[str] = None) -> Dict[str, Any]:
+        return self.store.update_operation(op["id"], status=status, error_code=code, error_message=message,
+                                           draft_media_id=media_id, result={"ui_status": message})
+
+    def _finish_handoff(self, account: AccountConfig, media_id: str, payload: Dict[str, Any]) -> Optional[str]:
+        # Do not report success or store a baseline derived only from the outbound request.
+        try:
+            item, snapshot = self._handoff_snapshot(account, media_id)
+            if (item["title"] == payload["title"] and item.get("thumb_media_id") == payload["thumb_media_id"]
+                    and "asset://" not in item["content"]):
+                return snapshot
+            return None
+        except Exception:
+            return None
+
     def sync_draft(self, req: DraftSyncRequest) -> Dict[str, Any]:
         account = get_account(req.account_key, self.settings)
         idem_key = req.idempotency_key or f"{account.key}:{req.article_id}:v{req.article_version}:draft_add"
@@ -343,11 +375,15 @@ class WeChatPublishService:
             action="draft_add",
             request_hash=req_hash,
             lock_owner=_default_lock_owner(),
+            one_shot=req.check_current is not None,
         )
         if not acquired:
             return {**op, "idempotent_replay": True}
 
+        write_started = False
         try:
+            if req.check_current is not None and (op.get("draft_media_id") or self.store.get_draft_binding(account.key, req.article_id)):
+                return self._handoff_stop(op, "needs_reconciliation", "LOCAL_DRAFT_EXISTS", "本机已记录草稿，停止新增，请人工核对。", op.get("draft_media_id"))
             # 若已有该次操作的 media_id（例如部分恢复场景），直接完成不重复创建
             if op.get("draft_media_id"):
                 done = self.store.update_operation(
@@ -359,8 +395,16 @@ class WeChatPublishService:
                 return {**done, "idempotent_replay": False}
 
             article_payload, meta = self._prepare_article_payload(account, req)
+            if req.check_current is not None and not req.check_current():
+                return self._handoff_stop(op, "failed", "HANDOFF_NOT_CURRENT", "任务已过期、版本已变化或无法确认，未写入草稿。")
+            write_started = True
             media_id = self.client.add_draft(account, article_payload)
-            canonical_hash = self._snapshot_remote_hash(account, media_id, meta["content_hash"])
+            if req.check_current is not None:
+                canonical_hash = self._finish_handoff(account, media_id, article_payload)
+                if canonical_hash is None:
+                    return self._handoff_stop(op, "needs_reconciliation", "READBACK_UNVERIFIED", "微信已返回草稿 ID，但未能确认回读，请人工核对。", media_id)
+            else:
+                canonical_hash = self._snapshot_remote_hash(account, media_id, meta["content_hash"])
 
             self.store.save_draft_binding(
                 account_key=account.key,
@@ -382,11 +426,14 @@ class WeChatPublishService:
                     "cover": meta["cover"],
                     "body_images": meta["body_images"],
                     "title": article_payload["title"],
+                    **({"readback_verified": True} if req.check_current is not None else {}),
                 },
             )
             return {**done, "idempotent_replay": False}
 
         except WeChatAmbiguousTransportError as e:
+            if req.check_current is not None:
+                return self._handoff_stop(op, "needs_reconciliation", "TRANSPORT_AMBIGUOUS", "微信写入结果不确定，请人工核对。")
             return self.store.update_operation(
                 op["id"],
                 status="needs_reconciliation",
@@ -406,6 +453,9 @@ class WeChatPublishService:
                 result={"endpoint": e.endpoint, "errcode": e.errcode, "errmsg": e.errmsg},
             )
         except Exception as e:
+            if req.check_current is not None:
+                return self._handoff_stop(op, "needs_reconciliation" if write_started else "failed",
+                                          "WRITE_UNCONFIRMED" if write_started else "INTERNAL_ERROR", "草稿同步异常，请人工核对。")
             return self.store.update_operation(
                 op["id"],
                 status="failed",
@@ -443,25 +493,37 @@ class WeChatPublishService:
             action="draft_update",
             request_hash=req_hash,
             lock_owner=_default_lock_owner(),
+            one_shot=req.check_current is not None,
         )
         if not acquired:
             return {**op, "idempotent_replay": True}
 
+        write_started = False
         try:
+            if req.check_current is not None:
+                baseline = binding.get("last_synced_content_hash", "") if binding else ""
+                if (req.conflict_resolution != "abort" or not binding or binding["draft_media_id"] != target_media_id
+                        or not baseline.startswith("handoff:")):
+                    return self._handoff_stop(op, "conflict", "BASELINE_UNAVAILABLE", "缺少同一草稿的可靠回读基线，请人工核对；未更新。", target_media_id)
+                if self._handoff_snapshot(account, target_media_id)[1] != baseline:
+                    return self._handoff_stop(op, "conflict", "REMOTE_DRAFT_MODIFIED", "微信草稿已有人工修改；未更新。", target_media_id)
             # 1. 拉取远端草稿与上次同步基线比对
-            remote = self.client.get_draft(account, target_media_id)
+            remote = self.client.get_draft(account, target_media_id) if req.check_current is None else {}
             news_items = remote.get("news_item") or []
             remote_item = news_items[0] if news_items else {}
             remote_title = str(remote_item.get("title") or "")
             remote_digest = str(remote_item.get("digest") or "")
             remote_content = str(remote_item.get("content") or "")
             remote_hash = normalize_for_diff_hash(remote_title, remote_digest, remote_content)
+            if binding and binding["last_synced_content_hash"].startswith("handoff:"):
+                remote_hash = self._handoff_hash(remote_item) if len(news_items) == 1 else ""
 
             if (
                 binding
                 and binding.get("last_synced_content_hash")
                 and remote_hash != binding["last_synced_content_hash"]
                 and req.conflict_resolution != "overwrite_remote"
+                and req.check_current is None
             ):
                 return self.store.update_operation(
                     op["id"],
@@ -484,8 +546,19 @@ class WeChatPublishService:
 
             # 2. 上传新图并更新同一条草稿
             article_payload, meta = self._prepare_article_payload(account, req)
+            if req.check_current is not None:
+                if self._handoff_snapshot(account, target_media_id)[1] != baseline:
+                    return self._handoff_stop(op, "conflict", "REMOTE_DRAFT_MODIFIED", "微信草稿已有人工修改；未更新。", target_media_id)
+                if not req.check_current():
+                    return self._handoff_stop(op, "failed", "HANDOFF_NOT_CURRENT", "任务已过期、版本已变化或无法确认，未更新草稿。")
+            write_started = True
             self.client.update_draft(account, target_media_id, article_payload, index=0)
-            canonical_hash = self._snapshot_remote_hash(account, target_media_id, meta["content_hash"])
+            if req.check_current is not None:
+                canonical_hash = self._finish_handoff(account, target_media_id, article_payload)
+                if canonical_hash is None:
+                    return self._handoff_stop(op, "needs_reconciliation", "READBACK_UNVERIFIED", "微信已接受更新，但未能确认回读，请人工核对。", target_media_id)
+            else:
+                canonical_hash = self._snapshot_remote_hash(account, target_media_id, meta["content_hash"])
 
             self.store.save_draft_binding(
                 account_key=account.key,
@@ -507,11 +580,14 @@ class WeChatPublishService:
                     "cover": meta["cover"],
                     "body_images": meta["body_images"],
                     "title": article_payload["title"],
+                    **({"readback_verified": True} if req.check_current is not None else {}),
                 },
             )
             return {**done, "idempotent_replay": False}
 
         except WeChatAmbiguousTransportError as e:
+            if req.check_current is not None:
+                return self._handoff_stop(op, "needs_reconciliation", "TRANSPORT_AMBIGUOUS", "微信写入结果不确定，请人工核对。", target_media_id)
             return self.store.update_operation(
                 op["id"],
                 status="needs_reconciliation",
@@ -534,6 +610,9 @@ class WeChatPublishService:
                 result={"endpoint": e.endpoint, "errcode": e.errcode, "errmsg": e.errmsg},
             )
         except Exception as e:
+            if req.check_current is not None:
+                return self._handoff_stop(op, "needs_reconciliation" if write_started else "failed",
+                                          "WRITE_UNCONFIRMED" if write_started else "INTERNAL_ERROR", "草稿同步异常，请人工核对。", target_media_id)
             return self.store.update_operation(
                 op["id"],
                 status="failed",

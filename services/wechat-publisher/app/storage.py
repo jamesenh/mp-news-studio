@@ -121,6 +121,7 @@ class OperationStore:
         request_hash: str,
         lock_owner: str,
         lock_ttl_seconds: int = 120,
+        one_shot: bool = False,
     ) -> Tuple[Dict[str, Any], bool]:
         """原子获取或创建操作记录。
 
@@ -150,7 +151,7 @@ class OperationStore:
                         and existing.get("lock_expires_at")
                         and existing["lock_expires_at"] > now
                     )
-                    if status in {"succeeded", "processing", "needs_reconciliation"} or lease_active:
+                    if one_shot or status in {"succeeded", "processing", "needs_reconciliation"} or lease_active:
                         conn.execute("COMMIT")
                         return existing, False
 

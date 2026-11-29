@@ -25,6 +25,7 @@ import {
 	storeAssetInR2,
 } from "./services/assets.ts";
 import { CollectionGuideError, getCollectionGuide, listCollectionMethodsForEditor } from "./services/collection-guide.ts";
+import { checkDraftHandoff, claimDraftHandoff, issueDraftHandoff, verifyDraftHandoff } from "./services/draft-handoff.ts";
 import {
 	addSourceSubscription,
 	createCircle,
@@ -638,6 +639,16 @@ export default {
 				}
 
 				// -- 阶段 4：编辑提交微信草稿箱同步/更新操作 --
+				const handoffMatch = path.match(/^\/api\/editor\/articles\/([^/]+)\/draft-handoff$/);
+				if (handoffMatch && method === "GET") {
+					const version = Number(url.searchParams.get("version"));
+					if (!Number.isSafeInteger(version) || version < 1) return errorResponse(400, "INVALID_VERSION", "需要指定已保存版本。");
+					const secret = env.PUBLISHER_API_TOKEN?.trim();
+					if (!secret) return errorResponse(503, "PUBLISHER_NOT_CONFIGURED", "尚未配置微信发布身份。");
+					const handoff = await issueDraftHandoff(env.DB, secret, url.origin, env.DEFAULT_WECHAT_ACCOUNT?.trim() || "default", decodeURIComponent(handoffMatch[1]), version);
+					return handoff ? jsonResponse(handoff) : errorResponse(409, "DRAFT_VERSION_CHANGED", "无法交接：请刷新并确认当前已保存的稿件和标题。");
+				}
+
 				const pubSubmitMatch = path.match(/^\/api\/editor\/articles\/([^/]+)\/publish$/);
 				if (pubSubmitMatch && method === "POST") {
 					const articleId = decodeURIComponent(pubSubmitMatch[1]);
@@ -672,6 +683,20 @@ export default {
 				const auth = await authenticateRole(request, env, "publisher", ctx);
 				if (!auth.ok) {
 					return errorResponse(auth.status ?? 401, "UNAUTHORIZED", auth.error ?? "Unauthorized");
+				}
+
+				if (path === "/api/publisher/draft-handoffs/claim" && method === "POST") {
+					const body = await parseJsonBody<{ ticket?: unknown }>(request);
+					const ticket = await verifyDraftHandoff(env.PUBLISHER_API_TOKEN!.trim(), url.origin, body?.ticket);
+					if (!ticket) return errorResponse(400, "INVALID_HANDOFF", "交接指令无效或过期，请从原站点重新生成。");
+					const claimed = await claimDraftHandoff(env.DB, ticket, auth.identity ?? "publisher-token");
+					if (!claimed.task && !claimed.operation) return errorResponse(409, "HANDOFF_NOT_CURRENT_OR_BUSY", "版本或草稿关联已变化，或本稿已有任务在执行/待核对。");
+					return jsonResponse(claimed);
+				}
+				const handoffCheck = path.match(/^\/api\/publisher\/draft-handoffs\/(wxop_[a-zA-Z0-9]+)\/current$/);
+				if (handoffCheck && method === "GET") {
+					if (!await checkDraftHandoff(env.DB, handoffCheck[1])) return errorResponse(409, "HANDOFF_NOT_CURRENT", "交接已过期或当前稿件版本已变化。");
+					return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
 				}
 
 				if (path === "/api/publisher/operations/claim" && method === "POST") {

@@ -859,6 +859,10 @@ textarea.field {
   box-shadow: var(--shadow-lg);
 }
 
+.handoff-dialog { color: var(--ink); max-width: min(680px, calc(100% - 24px)); }
+.handoff-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.handoff-dialog textarea { margin: 8px 0; max-height: 48vh; }
+
 .drawer-overlay {
   position: fixed;
   inset: 0;
