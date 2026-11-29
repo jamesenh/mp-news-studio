@@ -79,6 +79,7 @@ const MCP_TOOLS = [
 				},
 				items: {
 					type: "array",
+					description: "Prefer Simplified Chinese for titles and summaries. Technical terms and proper names may retain their original wording.",
 					items: {
 						type: "object",
 						properties: {
@@ -91,7 +92,10 @@ const MCP_TOOLS = [
 								type: "array",
 								items: {
 									type: "object",
-									properties: { quote: { type: "string" }, locator: { type: "string" } },
+									properties: {
+										quote: { type: "string", description: "Verbatim excerpt in the source's original language." },
+										locator: { type: "string" },
+									},
 									required: ["quote"],
 								},
 							},

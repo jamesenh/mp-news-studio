@@ -230,6 +230,7 @@ export async function getCollectionGuide(
 			include_keywords: JSON.parse(circle.include_keywords_json) as string[],
 			exclude_keywords: JSON.parse(circle.exclude_keywords_json) as string[],
 		},
+		submission_guidance: "回传新闻时，标题、摘要等自行撰写的内容优先使用简体中文。技术术语、产品名和项目名可保留原文。证据 quote 按原文逐字引用。",
 		methods: [
 			...guide.map((row) => ({ ...row, origin: "agent" as const })),
 			...fallback.map((row) => ({ ...row, origin: "subscription" as const })),

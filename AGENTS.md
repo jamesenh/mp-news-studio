@@ -10,9 +10,9 @@ Cloudflare Studio 提供圈子配置、新闻入库、写稿协作和微信草�
 
 ## 自主搜索与新闻回传
 
-1. 调用 MCP `list_active_subscriptions` 或 HTTP `GET /api/agent/subscriptions`，确认目标圈子的 `id`。每轮先调用 `get_collection_guide({"circle_id":"..."})` 或 HTTP `GET /api/agent/circles/{id}/collection-guide`，读取圈子规则、已验证的采集方式和备用订阅。返回默认最多 6 条，可用 `methods` 按 `feed`、`api`、`browser`、`web_search` 筛选（HTTP 示例 `?methods=feed,api&limit=6`），`limit` 最大为 8。
+1. 调用 MCP `list_active_subscriptions` 或 HTTP `GET /api/agent/subscriptions`，确认目标圈子的 `id`。每轮先调用 `get_collection_guide({"circle_id":"..."})` 或 HTTP `GET /api/agent/circles/{id}/collection-guide`，读取圈子规则、回传要求（`submission_guidance`）、已验证的采集方式和备用订阅。返回默认最多 6 条采集方式，可用 `methods` 按 `feed`、`api`、`browser`、`web_search` 筛选（HTTP 示例 `?methods=feed,api&limit=6`），`limit` 最大为 8。
 2. 根据用户指定的主题、时段和频率，在 Agent 自己的环境里搜索。按自身能力选用指南。遇到 `query_template` 时，将 `{topic}` 替换为本轮关键词。也可以主动寻找指南之外的来源。需要定时采集时，在 Agent 侧安排运行。
-3. 选取相关报道。回传可核查的原文 URL 和事实标题，有条件时附上简短摘要及原文证据。发布时间用 ISO 8601 UTC，无法确认时填 `null`。证据须为原文摘录，`locator` 写出出处。
+3. 选取相关报道。回传可核查的原文 URL 和事实标题，有条件时附上简短摘要及原文证据。回传的标题、摘要等自行撰写的内容优先使用简体中文，技术术语、产品名、项目名等可保留原文。发布时间用 ISO 8601 UTC，无法确认时填 `null`。证据 `quote` 按原文摘录，`locator` 写出出处。
 4. 调用 MCP `submit_news_items` 或 HTTP `POST /api/agent/news/items`，提交 `circle_id` 和 `items`。把这轮实际试过且值得复用或更新的采集方式放入 `source_observations`，每轮最多 12 条。为本轮生成唯一 `run_id`，网络重试时沿用。只回传观测时使用 `items: []`。
 
 示例请求体：

@@ -39,6 +39,7 @@ flowchart LR
 1. 站点地址 MP_STUDIO_URL=<https://你的域名>
 2. 采集身份令牌 MP_AGENT_API_TOKEN=<你的 AGENT_API_TOKEN>
 请查询可用圈子和关键词，选择合适的搜索方式采集新闻并直接回传，先验证一轮入库。需要定时运行时按我指定的频率配置 Hermes 定时任务，写稿和传图可接入 <https://你的域名>/mcp。
+回传的标题和摘要优先使用简体中文，技术术语、产品名和项目名可保留原文。证据摘录保持原文。
 ```
 
 ### 给 ChatGPT Dot 的安装提示词
@@ -47,7 +48,7 @@ flowchart LR
 1. 连接 Streamable HTTP MCP Server：<https://你的域名>/mcp
 2. 认证 Header：Authorization: Bearer <你的 AGENT_API_TOKEN>
 3. 调用 list_active_subscriptions 查圈子 ID，每轮用 get_collection_guide 读取共享采集指南；
-4. 用可用工具自主搜索指定圈子的新闻，通过 submit_news_items 回传新闻和采集观测。需要定时运行时按我指定的频率创建 Dot 自动化；
+4. 用可用工具自主搜索指定圈子的新闻，通过 submit_news_items 回传新闻和采集观测。标题和摘要优先使用简体中文，技术术语、产品名和项目名可保留原文。证据摘录保持原文。需要定时运行时按我指定的频率创建 Dot 自动化；
 5. 当我给你发送某个 article_id 时，通过 get_topic_snapshot 读取冻结素材，写稿配图后用 upload_article_asset 和 submit_article_draft 回传网站。
 ```
 
